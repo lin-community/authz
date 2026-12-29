@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Pure-Lin unified authorization engine (`v0.1.0`, `Lin >= 0.22.0`) combining **RBAC**, **Multi-Tenant Domain isolation**, **ABAC** (powered by `lin-community/expr` bounded bytecode VM), and **ReBAC** relation graphs with cycle and depth protection (`MAX_REBAC_DEPTH = 16`).
+Pure-Lin unified authorization engine (`v0.1.2`, `Lin >= 0.22.0`) combining **RBAC**, **Multi-Tenant Domain isolation**, **ABAC** (powered by `lin-community/expr` bounded bytecode VM), and **ReBAC** relation graphs with cycle and depth protection (`MAX_REBAC_DEPTH = 16`).
 
 ## Features
 
@@ -55,18 +55,18 @@ let decision = try enforcer.Enforce(authz.AuthRequest{
 
 ## Benchmarks
 
-Verified on `Lin 0.22.0-dev` snapshot (native, commit `d4ca02e`):
+Verified on `Lin 0.22.0-rc.1` (`aarch64-macos`, `--opt speed --samples 5 --time 200ms`):
 
-| Benchmark | Time |
-| --- | --- |
-| `BenchPolicyRbacEnforce` | `5.3 us` |
-| `BenchPolicyAbacCompiledExprEnforce` | `9.6 us` |
-| `BenchPolicyRebacMultiHop` | `4.1 us` |
+| Benchmark | `0.1.1` Baseline | `0.1.2` Optimized | Speedup |
+| --- | --- | --- | --- |
+| `BenchPolicyRbacEnforce` | `5.2 us` (`2.5 KB / 41 allocs`) | `920.3 ns` (`15 B / 1 alloc`) | **5.65x** |
+| `BenchPolicyAbacCompiledExprEnforce` | `9.4 us` (`5.4 KB / 53 allocs`) | `2.0 us` (`782 B / 5 allocs`) | **4.70x** |
+| `BenchPolicyRebacMultiHop` | `3.7 us` (`1.1 KB / 33 allocs`) | `653.5 ns` (`16 B / 1 alloc`) | **5.66x** |
 
 ## Cross-Target Support & Scope
 
-- Checked with zero warnings on `native --include-tests`, `x86_64-linux`, and `wasm32-wasi`.
-- Dependency: `lin-community/expr` (`>=0.1.2`).
+- Checked with zero warnings on `native --include-tests`, `x86_64-linux --include-tests`, `x86_64-windows --include-tests`, and `wasm32-wasi`.
+- Dependency: `lin-community/expr` (`>=0.1.2`, locked to `0.1.4`).
 - Resource limits include `MAX_REBAC_DEPTH = 16`, `MAX_ROLE_DEPTH = 16`, `MAX_REBAC_VISITS = 512`, and `MAX_POLICY_RULES = 100000`. Persistent backing stores can be plugged in via the `PolicyStore` trait (`MemoryPolicyStore` is included out of the box).
 
 ## Verification

@@ -947,3 +947,184 @@ fun TestConcurrentEnforceAndAtomicHotReloadRace(t: ^testing.Test) {
 	}
 	t.Assert(allOk, "all 8 concurrent enforcement + hot-reload coroutines must pass race-free")
 }
+
+@Test
+fun TestOptimizedRoleSetAbacMaskMatcherAndEnforceParity(t: ^testing.Test) {
+	// 1. RoleSet scaling across inline (<=8), overflow (9..16), and hash-map (>16) fan-out.
+	var wideB = PolicyBuilder.New()
+		.Allow("allow-r19", "role19", "t1", "/wide/:tenant/*", " read | write ", "")
+		.Allow("allow-exact", "alice", "t1", "/api/v1/*", "read", "")
+	var k = 0
+	for k < 20 {
+		wideB = wideB.AddRoleInDomain("alice", "role" + k.ToString(), "t1")
+		k += 1
+	}
+	let wideEnf = match wideB.BuildEnforcer() {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let roleMap = match CollectRolesInDomain(wideEnf.Snapshot().roleBindings, "alice", "t1") {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(roleMap.Len(), 21, "alice + 20 roles should promote RoleSet to Map cleanly")
+	t.Assert(roleMap.Has("role0") && roleMap.Has("role7") && roleMap.Has("role8") && roleMap.Has("role19"))
+
+	// Verify /:param/* exact prefix match, deep suffix match, whitespace-trimmed pipe action, and /api/v1 base match.
+	let reqs: List[AuthRequest] = [
+		AuthRequest{
+			subject: "alice"
+			domain: "t1"
+			object: "/wide/acme"
+			action: "write"
+		},
+		AuthRequest{
+			subject: "alice"
+			domain: "t1"
+			object: "/wide/acme/sub/item"
+			action: "read"
+		},
+		AuthRequest{
+			subject: "alice"
+			domain: "t1"
+			object: "/wide/"
+			action: "read"
+		},
+		AuthRequest{
+			subject: "alice"
+			domain: "t1"
+			object: "/api/v1"
+			action: "read"
+		},
+		AuthRequest{
+			subject: "alice"
+			domain: "t1"
+			object: "/api/v1/.hidden/v1.2"
+			action: "read"
+		},
+		AuthRequest{
+			subject: "alice"
+			domain: "t1"
+			object: "/api/v1/%2E%2E/secret"
+			action: "read"
+		},
+		AuthRequest{
+			subject: "alice"
+			domain: "t1"
+			object: "/api/v1/%2Fsecret"
+			action: "read"
+		},
+		AuthRequest{
+			subject: "alice"
+			domain: "t1"
+			object: "/api/v1/%5Csecret"
+			action: "read"
+		},
+		AuthRequest{
+			subject: "alice"
+			domain: "t1"
+			object: "/api/v1/\\secret"
+			action: "read"
+		},
+		AuthRequest{
+			subject: "alice"
+			domain: "t1"
+			object: "/api/v1/."
+			action: "read"
+		},
+		AuthRequest{
+			subject: "alice"
+			domain: "t1"
+			object: "/api/v1/.."
+			action: "read"
+		},
+	]
+	let expected: List[Bool] = [
+		true, true, false, true, true, false, false, false, false, false, false,
+	]
+	var i = 0
+	for i < reqs.Len() {
+		let dec = match wideEnf.Enforce(reqs[i]) {
+			.Ok(d) => d
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		t.Equal(dec.allowed, expected[i], "Enforce result mismatch at index " + i.ToString())
+		t.Equal(wideEnf.IsAllowed(reqs[i]), dec.allowed, "IsAllowed vs Enforce parity at index " + i.ToString())
+		i += 1
+	}
+
+	// 2. Multi-rule ABAC incremental env population: rule 1 reads only `attrs`, rule 2 reads `roles`,
+	//    reserved fields (`sub`, `dom`, `obj`, `act`, `r_sub`, `r_dom`, `r_obj`, `r_act`), and flattened attr `level`.
+	let abacEnf = match PolicyBuilder.New()
+		.WithCombineStrategy(.DenyOverride)
+		.AddRoleInDomain("alice", "auditor", "corp")
+		.Allow("r-attrs", "auditor", "corp", "/ledger/:id", "read", #"attrs.dept == "finance" && attrs.clearance >= 2"#)
+		.Deny(
+			"r-full",
+			"auditor",
+			"corp",
+			"/ledger/:id",
+			"read",
+			#"level < 5 && sub == "alice" && r_sub == "alice" && dom == "corp" && r_dom == "corp" && obj == "/ledger/99" && r_obj == "/ledger/99" && act == "read" && r_act == "read" && len(roles) == 2"#,
+		)
+		.BuildEnforcer() {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	let attrsLow: Map[String, expr.ExprValue] = [:]
+	attrsLow.Set("dept", .Str("finance"))
+	attrsLow.Set("clearance", .Int(3))
+	attrsLow.Set("level", .Int(4))
+	let reqLow = AuthRequest{
+		subject: "alice"
+		domain: "corp"
+		object: "/ledger/99"
+		action: "read"
+		attrs: attrsLow
+	}
+	let decLow = match abacEnf.Enforce(reqLow) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(!decLow.allowed, "second ABAC rule reading flattened level + roles + reserved fields must deny")
+	t.Equal(decLow.matchedRuleId, "r-full")
+	t.Equal(abacEnf.IsAllowed(reqLow), false, "IsAllowed parity with multi-rule ABAC deny")
+
+	let attrsHigh: Map[String, expr.ExprValue] = [:]
+	attrsHigh.Set("dept", .Str("finance"))
+	attrsHigh.Set("clearance", .Int(3))
+	attrsHigh.Set("level", .Int(5))
+	let reqHigh = AuthRequest{
+		subject: "alice"
+		domain: "corp"
+		object: "/ledger/99"
+		action: "read"
+		attrs: attrsHigh
+	}
+	let decHigh = match abacEnf.Enforce(reqHigh) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(decHigh.allowed, "level == 5 should bypass deny rule and allow via r-attrs")
+	t.Equal(decHigh.matchedRuleId, "r-attrs")
+	t.Equal(abacEnf.IsAllowed(reqHigh), true, "IsAllowed parity with multi-rule ABAC allow")
+}

@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-纯 Lin 统一权限引擎（`v0.1.0`，`Lin >= 0.22.0`）：融合 **RBAC**、**多租户域隔离**、**ABAC**（基于 `lin-community/expr` 有界字节码虚拟机）与 **ReBAC** 关系图（内置环路检测与深度防线 `MAX_REBAC_DEPTH = 16`）。
+纯 Lin 统一权限引擎（`v0.1.2`，`Lin >= 0.22.0`）：融合 **RBAC**、**多租户域隔离**、**ABAC**（基于 `lin-community/expr` 有界字节码虚拟机）与 **ReBAC** 关系图（内置环路检测与深度防线 `MAX_REBAC_DEPTH = 16`）。
 
 ## 核心特性
 
@@ -55,18 +55,18 @@ let decision = try enforcer.Enforce(authz.AuthRequest{
 
 ## 基准测试
 
-在 `Lin 0.22.0-dev` 快照（native，commit `d4ca02e`）上实测：
+在 `Lin 0.22.0-rc.1`（`aarch64-macos`，`--opt speed --samples 5 --time 200ms`）上实测：
 
-| 基准项 | 耗时 |
-| --- | --- |
-| `BenchPolicyRbacEnforce` | `5.3 us` |
-| `BenchPolicyAbacCompiledExprEnforce` | `9.6 us` |
-| `BenchPolicyRebacMultiHop` | `4.1 us` |
+| 基准项 | `0.1.1` 基线 | `0.1.2` 优化后 | 加速比 |
+| --- | --- | --- | --- |
+| `BenchPolicyRbacEnforce` | `5.2 us`（`2.5 KB / 41 allocs`） | `920.3 ns`（`15 B / 1 alloc`） | **5.65x** |
+| `BenchPolicyAbacCompiledExprEnforce` | `9.4 us`（`5.4 KB / 53 allocs`） | `2.0 us`（`782 B / 5 allocs`） | **4.70x** |
+| `BenchPolicyRebacMultiHop` | `3.7 us`（`1.1 KB / 33 allocs`） | `653.5 ns`（`16 B / 1 alloc`） | **5.66x** |
 
 ## 跨目标支持与说明
 
-- 已通过 `native --include-tests`、`x86_64-linux`、`wasm32-wasi` 零警告检查。
-- 依赖：`lin-community/expr`（`>=0.1.2`）。
+- 已通过 `native --include-tests`、`x86_64-linux --include-tests`、`x86_64-windows --include-tests` 与 `wasm32-wasi` 零警告检查。
+- 依赖：`lin-community/expr`（`>=0.1.2`，锁至 `0.1.4`）。
 - 默认安全上限包含 `MAX_REBAC_DEPTH = 16`、`MAX_ROLE_DEPTH = 16`、`MAX_REBAC_VISITS = 512` 与 `MAX_POLICY_RULES = 100000`。内置 `MemoryPolicyStore`，持久化存储可通过实现 `PolicyStore` Trait 接入。
 
 ## 验证

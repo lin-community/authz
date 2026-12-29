@@ -4,156 +4,416 @@ import expr
 import std.strings
 import std.sync
 
+/// Single-pass `@NoGC` check rejecting path traversal segments (`..`, `.`, `\`, `//`, encoded `%2e`/`%2f`/`%5c`/`%00`).
+@NoGC
+fun HasPathTraversalBytes(bs: Slice[U8]) -> Bool {
+	let n = bs.Len()
+	var segStart: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		let b = bs[i]
+		if b == b'\\' {
+			return true
+		}
+		if b == b'/' {
+			if i + 1 < n && bs[i + 1] == b'/' {
+				return true
+			}
+			let segLen = i - segStart
+			if (segLen == 1 && bs[segStart] == b'.') ||
+					(segLen == 2 && bs[segStart] == b'.' && bs[segStart + 1] == b'.') {
+				return true
+			}
+			segStart = i + 1
+		} else if b == b'%' && i + 2 < n {
+			let h1 = bs[i + 1]
+			let h2 = bs[i + 2] | 0x20u8
+			if h1 == b'2' && (h2 == b'e' || h2 == b'f') {
+				return true
+			}
+			if h1 == b'5' && h2 == b'c' {
+				return true
+			}
+			if h1 == b'0' && bs[i + 2] == b'0' {
+				return true
+			}
+		}
+		i += 1
+	}
+	let tailLen = n - segStart
+	if (tailLen == 1 && bs[segStart] == b'.') || (tailLen == 2 && bs[segStart] == b'.' && bs[segStart + 1] == b'.') {
+		return true
+	}
+	false
+}
+
 /// Rejects path traversal segments (`..`, `.`, `\`, `//`, encoded `%2e`/`%2f`/`%5c`/`%00`) in resource paths.
 fun HasPathTraversal(obj: String) -> Bool {
-	if obj.Contains("\\") || obj.Contains("//") {
+	HasPathTraversalBytes(obj.Bytes())
+}
+
+@Inline
+@NoGC
+fun SlicesEqualRange(a: Slice[U8], aStart: I64, aLen: I64, b: Slice[U8], bStart: I64, bLen: I64) -> Bool {
+	if aLen != bLen {
+		return false
+	}
+	var k: I64 = 0
+	for k < aLen {
+		if a[aStart + k] != b[bStart + k] {
+			return false
+		}
+		k += 1
+	}
+	true
+}
+
+@NoGC
+fun ContainsSlashColon(bs: Slice[U8]) -> Bool {
+	let n = bs.Len()
+	var i: I64 = 0
+	for i + 1 < n {
+		if bs[i] == b'/' && bs[i + 1] == b':' {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+/// Zero-alloc `@NoGC` matcher for object patterns (exact, `*`, prefix `/*`, `:param`, or combined `/:param/*`).
+@NoGC
+fun ObjectPatternMatchesBytes(rb: Slice[U8], pb: Slice[U8]) -> Bool {
+	let rn = rb.Len()
+	let pn = pb.Len()
+	if pn == 1 && pb[0] == b'*' {
 		return true
 	}
-	if obj == ".." || obj.StartsWith("../") || obj.EndsWith("/..") || obj.Contains("/../") {
+	if SlicesEqualRange(rb, 0, rn, pb, 0, pn) {
 		return true
 	}
-	if obj == "." || obj.StartsWith("./") || obj.EndsWith("/.") || obj.Contains("/./") {
-		return true
+	if ContainsSlashColon(pb) {
+		// Segment-by-segment comparison matching `reqObj.Split("/")` vs `pat.Split("/")`.
+		let trailingWildcard = pn >= 2 && pb[pn - 2] == b'/' && pb[pn - 1] == b'*'
+		let pLimit = if trailingWildcard { pn - 2 } else { pn }
+		var ri: I64 = 0
+		var pi: I64 = 0
+		for {
+			var pEnd = pi
+			for pEnd < pLimit && pb[pEnd] != b'/' {
+				pEnd += 1
+			}
+			var rEnd = ri
+			for rEnd < rn && rb[rEnd] != b'/' {
+				rEnd += 1
+			}
+			let pSegLen = pEnd - pi
+			let rSegLen = rEnd - ri
+			if pSegLen > 0 && pb[pi] == b':' {
+				if rSegLen == 0 {
+					return false
+				}
+			} else if !SlicesEqualRange(pb, pi, pSegLen, rb, ri, rSegLen) {
+				return false
+			}
+			let pMore = pEnd < pLimit
+			let rMore = rEnd < rn
+			if !pMore {
+				if trailingWildcard {
+					// Fixed segments matched; trailing `/*` allows exact or more segments.
+					return true
+				}
+				return !rMore
+			}
+			if !rMore {
+				return false
+			}
+			pi = pEnd + 1
+			ri = rEnd + 1
+		}
 	}
-	if obj.Contains("%2e") || obj.Contains("%2E") || obj.Contains("%2f") ||
-			obj.Contains("%2F") || obj.Contains("%5c") || obj.Contains("%5C") || obj.Contains("%00") {
-		return true
+	if pn >= 2 && pb[pn - 2] == b'/' && pb[pn - 1] == b'*' {
+		let prefixLen = pn - 1 // keeps trailing '/'
+		if rn >= prefixLen && SlicesEqualRange(rb, 0, prefixLen, pb, 0, prefixLen) {
+			return true
+		}
+		let baseLen = pn - 2
+		if baseLen > 0 && SlicesEqualRange(rb, 0, rn, pb, 0, baseLen) {
+			return true
+		}
+		return false
 	}
 	false
 }
 
 /// Matches a request object against a policy object pattern (exact, `*`, prefix `/*`, `:param`, or combined `/:param/*`).
 fun ObjectPatternMatches(reqObj: String, pat: String) -> Bool {
-	if pat == "*" {
+	ObjectPatternMatchesBytes(reqObj.Bytes(), pat.Bytes())
+}
+
+/// Zero-alloc `@NoGC` matcher for `*`, exact, or `|`-delimited action set like `read|write`.
+@NoGC
+fun ActionMatchesBytes(rb: Slice[U8], pb: Slice[U8]) -> Bool {
+	let rn = rb.Len()
+	let pn = pb.Len()
+	if pn == 1 && pb[0] == b'*' {
 		return true
 	}
-	if reqObj == pat {
-		return true
-	}
-	if pat.Contains("/:") {
-		let rSegs = reqObj.Split("/")
-		let pSegs = pat.Split("/")
-		let trailingWildcard = pSegs.Len() > 0 && pSegs[pSegs.Len() - 1] == "*"
-		if trailingWildcard {
-			let fixedCount = pSegs.Len() - 1
-			if rSegs.Len() < fixedCount {
-				return false
+	var start: I64 = 0
+	var i: I64 = 0
+	for i <= pn {
+		if i == pn || pb[i] == b'|' {
+			var lo = start
+			for lo < i && (pb[lo] == b' ' || pb[lo] == b'\t' || pb[lo] == b'\r' || pb[lo] == b'\n') {
+				lo += 1
 			}
-			var i = 0
-			for i < fixedCount {
-				let ps = pSegs[i]
-				let rs = rSegs[i]
-				if ps.StartsWith(":") {
-					if rs.Len() == 0 {
-						return false
-					}
-				} else if ps != rs {
-					return false
-				}
-				i += 1
+			var hi = i
+			for hi > lo && (pb[hi - 1] == b' ' || pb[hi - 1] == b'\t' || pb[hi - 1] == b'\r' || pb[hi - 1] == b'\n') {
+				hi -= 1
 			}
-			return true
-		}
-		if rSegs.Len() != pSegs.Len() {
-			return false
-		}
-		var i = 0
-		for i < pSegs.Len() {
-			let ps = pSegs[i]
-			let rs = rSegs[i]
-			if ps.StartsWith(":") {
-				if rs.Len() == 0 {
-					return false
-				}
-			} else if ps != rs {
-				return false
+			if SlicesEqualRange(rb, 0, rn, pb, lo, hi - lo) {
+				return true
 			}
-			i += 1
+			start = i + 1
 		}
-		return true
-	}
-	if pat.EndsWith("/*") {
-		let prefix = pat.Slice(0, pat.Len() - 1) // keeps trailing '/'
-		if reqObj.StartsWith(prefix) {
-			return true
-		}
-		// Also match exact base without trailing slash if prefix is `/docs/` and reqObj is `/docs`
-		let base = pat.Slice(0, pat.Len() - 2)
-		if base.Len() > 0 && reqObj == base {
-			return true
-		}
-		return false
+		i += 1
 	}
 	false
 }
 
 /// Matches request action against policy action (`*`, exact, or `|`-delimited action set like `read|write`).
 fun ActionMatches(reqAct: String, patAct: String) -> Bool {
-	if patAct == "*" {
-		return true
-	}
-	if patAct.Contains("|") {
-		let parts = patAct.Split("|")
-		for part in parts {
-			if part.Trim() == reqAct {
-				return true
-			}
-		}
-		return false
-	}
-	reqAct == patAct
+	ActionMatchesBytes(reqAct.Bytes(), patAct.Bytes())
 }
 
 /// Strict multi-tenant domain match: a rule with `domain == "*"` applies across tenants,
 /// whereas a request can NEVER use `"*"` to impersonate a tenant-scoped rule.
+@Inline
+@NoGC
 fun RuleDomainMatches(reqDomain: String, ruleDomain: String) -> Bool {
-	if ruleDomain == "*" {
+	if ruleDomain.Len() == 1 && ruleDomain.ByteAt(0) == b'*' {
 		return true
 	}
-	if reqDomain.Len() == 0 || reqDomain == "*" {
+	if reqDomain.Len() == 0 || (reqDomain.Len() == 1 && reqDomain.ByteAt(0) == b'*') {
 		return false
 	}
 	reqDomain == ruleDomain
 }
 
-fun BuildAbacEnv(req: AuthRequest, roles: Map[String, Bool]) -> expr.Env {
-	let env: expr.Env = [:]
-	env.Set("attrs", .Obj(req.attrs))
-	// Also expose individual attributes under their keys when they don't shadow reserved request fields.
-	let keys = req.attrs.Keys()
-	for k in keys {
-		if k != "sub" && k != "dom" && k != "obj" && k != "act" && k != "attrs" &&
-				k != "roles" && k != "r_sub" && k != "r_dom" && k != "r_obj" && k != "r_act" {
-			if let .Some(v) = req.attrs.Get(k) {
+const ENV_ATTRS: U32 = 1u32 << 0
+const ENV_ROLES: U32 = 1u32 << 1
+const ENV_SUB: U32 = 1u32 << 2
+const ENV_DOM: U32 = 1u32 << 3
+const ENV_OBJ: U32 = 1u32 << 4
+const ENV_ACT: U32 = 1u32 << 5
+const ENV_R_SUB: U32 = 1u32 << 6
+const ENV_R_DOM: U32 = 1u32 << 7
+const ENV_R_OBJ: U32 = 1u32 << 8
+const ENV_R_ACT: U32 = 1u32 << 9
+const ENV_FLAT_ATTRS: U32 = 1u32 << 10
+const ENV_ALL: U32 = (1u32 << 11) - 1u32
+
+@Inline
+@NoGC
+fun IsIdentStartByte(b: U8) -> Bool {
+	(b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'_'
+}
+
+@Inline
+@NoGC
+fun IsIdentContByte(b: U8) -> Bool {
+	IsIdentStartByte(b) || (b >= b'0' && b <= b'9')
+}
+
+@Inline
+@NoGC
+fun BytesEqLit(bs: Slice[U8], start: I64, len: I64, lit: String) -> Bool {
+	let lbs = lit.Bytes()
+	if len != lbs.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < len {
+		if bs[start + i] != lbs[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+/// Conservatively computes which `expr.Env` bindings a compiled ABAC condition can possibly read.
+/// Guarantees zero false negatives: any non-keyword/non-reserved top-level identifier sets `ENV_FLAT_ATTRS`.
+@NoGC
+fun ComputeAbacEnvMask(src: String) -> U32 {
+	let bs = src.Bytes()
+	let n = bs.Len()
+	if n == 0 {
+		return 0u32
+	}
+	var mask: U32 = 0u32
+	var i: I64 = 0
+	var prevNonWs: U8 = 0u8
+	for i < n {
+		let b = bs[i]
+		if b == b'"' || b == b'\'' {
+			let q = b
+			i += 1
+			for i < n {
+				let c = bs[i]
+				if c == b'\\' {
+					i += 2
+				} else if c == q {
+					i += 1
+					break
+				} else {
+					i += 1
+				}
+			}
+			prevNonWs = q
+		} else if IsIdentStartByte(b) {
+			let start = i
+			i += 1
+			for i < n && IsIdentContByte(bs[i]) {
+				i += 1
+			}
+			let len = i - start
+			if prevNonWs != b'.' {
+				var look = i
+				for look < n && (bs[look] == b' ' || bs[look] == b'\t' || bs[look] == b'\r' || bs[look] == b'\n') {
+					look += 1
+				}
+				let isCall = look < n && bs[look] == b'('
+				if !isCall {
+					if BytesEqLit(bs, start, len, "attrs") {
+						mask = mask | ENV_ATTRS
+					} else if BytesEqLit(bs, start, len, "roles") {
+						mask = mask | ENV_ROLES
+					} else if BytesEqLit(bs, start, len, "sub") {
+						mask = mask | ENV_SUB
+					} else if BytesEqLit(bs, start, len, "dom") {
+						mask = mask | ENV_DOM
+					} else if BytesEqLit(bs, start, len, "obj") {
+						mask = mask | ENV_OBJ
+					} else if BytesEqLit(bs, start, len, "act") {
+						mask = mask | ENV_ACT
+					} else if BytesEqLit(bs, start, len, "r_sub") {
+						mask = mask | ENV_R_SUB
+					} else if BytesEqLit(bs, start, len, "r_dom") {
+						mask = mask | ENV_R_DOM
+					} else if BytesEqLit(bs, start, len, "r_obj") {
+						mask = mask | ENV_R_OBJ
+					} else if BytesEqLit(bs, start, len, "r_act") {
+						mask = mask | ENV_R_ACT
+					} else if BytesEqLit(bs, start, len, "true") ||
+							BytesEqLit(bs, start, len, "false") ||
+							BytesEqLit(bs, start, len, "null") ||
+							BytesEqLit(bs, start, len, "nil") || BytesEqLit(bs, start, len, "in") ||
+							BytesEqLit(bs, start, len, "and") || BytesEqLit(bs, start, len, "or") ||
+							BytesEqLit(bs, start, len, "not") {
+						// Literal / operator keyword: does not read env.
+					} else {
+						mask = mask | ENV_FLAT_ATTRS
+					}
+				}
+			}
+			prevNonWs = b'a'
+		} else if b >= 0x80u8 {
+			return ENV_ALL
+		} else {
+			if b != b' ' && b != b'\t' && b != b'\r' && b != b'\n' {
+				prevNonWs = b
+			}
+			i += 1
+		}
+	}
+	mask
+}
+
+/// Populates only the `expr.Env` entries required by `neededMask` that have not yet been populated.
+fun PopulateAbacEnv(env: expr.Env, req: AuthRequest, roles: RoleSet, neededMask: U32, var populatedMask: U32) {
+	let missing = neededMask & (ENV_ALL ^ populatedMask)
+	if missing == 0u32 {
+		return
+	}
+	if (missing & ENV_FLAT_ATTRS) != 0u32 {
+		for k, v in req.attrs {
+			if k != "sub" && k != "dom" && k != "obj" && k != "act" && k != "attrs" &&
+					k != "roles" && k != "r_sub" && k != "r_dom" && k != "r_obj" && k != "r_act" {
 				env.Set(k, v)
 			}
 		}
 	}
-	let roleList: List[expr.ExprValue] = []
-	for rk in roles.Keys() {
-		roleList.Push(.Str(rk))
+	if (missing & ENV_ATTRS) != 0u32 {
+		env.Set("attrs", .Obj(req.attrs))
 	}
-	env.Set("roles", .Arr(roleList))
-	env.Set("sub", .Str(req.subject))
-	env.Set("dom", .Str(req.domain))
-	env.Set("obj", .Str(req.object))
-	env.Set("act", .Str(req.action))
-	env.Set("r_sub", .Str(req.subject))
-	env.Set("r_dom", .Str(req.domain))
-	env.Set("r_obj", .Str(req.object))
-	env.Set("r_act", .Str(req.action))
-	env
+	if (missing & ENV_ROLES) != 0u32 {
+		let roleList = List[expr.ExprValue].WithCapacity(roles.Len())
+		var i: I64 = 0
+		for i < roles.Len() {
+			roleList.Push(.Str(roles.At(i)))
+			i += 1
+		}
+		env.Set("roles", .Arr(roleList))
+	}
+	if (missing & ENV_SUB) != 0u32 {
+		env.Set("sub", .Str(req.subject))
+	}
+	if (missing & ENV_DOM) != 0u32 {
+		env.Set("dom", .Str(req.domain))
+	}
+	if (missing & ENV_OBJ) != 0u32 {
+		env.Set("obj", .Str(req.object))
+	}
+	if (missing & ENV_ACT) != 0u32 {
+		env.Set("act", .Str(req.action))
+	}
+	if (missing & ENV_R_SUB) != 0u32 {
+		env.Set("r_sub", .Str(req.subject))
+	}
+	if (missing & ENV_R_DOM) != 0u32 {
+		env.Set("r_dom", .Str(req.domain))
+	}
+	if (missing & ENV_R_OBJ) != 0u32 {
+		env.Set("r_obj", .Str(req.object))
+	}
+	if (missing & ENV_R_ACT) != 0u32 {
+		env.Set("r_act", .Str(req.action))
+	}
+	populatedMask = populatedMask | missing
+}
+
+struct EnforcerState {
+	snap: PolicySnapshot
+	abacMasks: List[U32]
+}
+
+fun BuildEnforcerState(snap: PolicySnapshot) -> EnforcerState {
+	let n = snap.rules.Len()
+	let masks = List[U32].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		let r = snap.rules[i]
+		match r.compiled {
+			.Some(_) => masks.Push(ComputeAbacEnvMask(r.conditionExpr))
+			.None => masks.Push(0u32)
+		}
+		i += 1
+	}
+	EnforcerState{ snap: snap; abacMasks: masks }
 }
 
 /// Thread-safe, atomic hot-reloadable authorization enforcer.
 pub struct Enforcer {
-	snapshotLock: sync.RwLock[PolicySnapshot]
+	snapshotLock: sync.RwLock[EnforcerState]
 }
 
 def Enforcer {
 	/// Creates an `Enforcer` backed by a compiled `PolicySnapshot`.
 	pub fun New(snapshot: PolicySnapshot) -> Enforcer {
-		Enforcer{ snapshotLock: sync.RwLock[PolicySnapshot].New(snapshot) }
+		Enforcer{
+			snapshotLock: sync.RwLock[EnforcerState].New(BuildEnforcerState(snapshot))
+		}
 	}
 
 	/// Parses Casbin `.conf` + `.csv`, precompiles ABAC expressions, and returns an `Enforcer`.
@@ -194,13 +454,35 @@ def Enforcer {
 		.Ok(Enforcer.New(snap))
 	}
 
+	fun LoadState(self) -> EnforcerState {
+		var g = self.snapshotLock.Read()
+		defer {
+			g.Unlock()
+		}
+		let st = g.Get()
+		EnforcerState{
+			snap: PolicySnapshot{
+				version: st.snap.version
+				model: st.snap.model
+				rules: st.snap.rules
+				roleBindings: st.snap.roleBindings
+				resourceBindings: st.snap.resourceBindings
+				relations: st.snap.relations
+				implications: st.snap.implications
+				inheritRules: st.snap.inheritRules
+				exprLimits: st.snap.exprLimits
+			}
+			abacMasks: st.abacMasks
+		}
+	}
+
 	/// Returns a copy of the currently active immutable `PolicySnapshot`.
 	pub fun Snapshot(self) -> PolicySnapshot {
 		var g = self.snapshotLock.Read()
 		defer {
 			g.Unlock()
 		}
-		let s = g.Get()
+		let s = g.Get().snap
 		PolicySnapshot{
 			version: s.version
 			model: s.model
@@ -220,30 +502,32 @@ def Enforcer {
 		defer {
 			g.Unlock()
 		}
-		g.Get().version
+		g.Get().snap.version
 	}
 
 	/// Atomically swaps in a pre-validated `PolicySnapshot`, advancing version if needed.
 	pub fun Reload(self, newSnap: PolicySnapshot) -> I64 {
+		let nextState = BuildEnforcerState(newSnap)
 		var g = self.snapshotLock.Write()
 		defer {
 			g.Unlock()
 		}
 		let cur = g.Get()
-		let nextVer = if newSnap.version > cur.version {
+		let nextVer = if newSnap.version > cur.snap.version {
 			newSnap.version
 		} else {
-			cur.version + 1
+			cur.snap.version + 1
 		}
-		cur.version = nextVer
-		cur.model = newSnap.model
-		cur.rules = newSnap.rules
-		cur.roleBindings = newSnap.roleBindings
-		cur.resourceBindings = newSnap.resourceBindings
-		cur.relations = newSnap.relations
-		cur.implications = newSnap.implications
-		cur.inheritRules = newSnap.inheritRules
-		cur.exprLimits = newSnap.exprLimits
+		cur.snap.version = nextVer
+		cur.snap.model = nextState.snap.model
+		cur.snap.rules = nextState.snap.rules
+		cur.snap.roleBindings = nextState.snap.roleBindings
+		cur.snap.resourceBindings = nextState.snap.resourceBindings
+		cur.snap.relations = nextState.snap.relations
+		cur.snap.implications = nextState.snap.implications
+		cur.snap.inheritRules = nextState.snap.inheritRules
+		cur.snap.exprLimits = nextState.snap.exprLimits
+		cur.abacMasks = nextState.abacMasks
 		nextVer
 	}
 
@@ -305,11 +589,165 @@ def Enforcer {
 		CheckRelation(snap, subject, relation, object, domain)
 	}
 
-	/// Convenience fail-closed boolean wrapper around `Enforce`.
+	/// Convenience fail-closed boolean wrapper around `Enforce` with zero audit-trace allocations.
 	pub fun IsAllowed(self, req: AuthRequest) -> Bool {
-		match self.Enforce(req) {
-			.Ok(dec) => dec.allowed
-			.Err(_) => false
+		if req.subject.Len() == 0 || req.object.Len() == 0 || req.action.Len() == 0 {
+			return false
+		}
+		let reqObjBs = req.object.Bytes()
+		let reqActBs = req.action.Bytes()
+		if HasControlCharBytes(req.subject.Bytes()) ||
+				HasControlCharBytes(req.domain.Bytes()) || HasControlCharBytes(reqObjBs) ||
+				HasControlCharBytes(reqActBs) {
+			return false
+		}
+		if HasPathTraversalBytes(reqObjBs) {
+			return false
+		}
+		let st = self.LoadState()
+		let snap = st.snap
+
+		if req.requiredRelation.Len() > 0 {
+			match CheckRelation(snap, req.subject, req.requiredRelation, req.object, req.domain) {
+				.Ok(hasRel) => {
+					if !hasRel {
+						return false
+					}
+					if snap.rules.Len() == 0 {
+						return true
+					}
+				}
+				.Err(_) => return false
+			}
+		}
+
+		let hasRoleBindings = snap.roleBindings.Len() > 0
+		var subjectRoles = RoleSet.Single(req.subject)
+		if hasRoleBindings {
+			match CollectRolesInto(snap.roleBindings, req.subject, req.domain, var subjectRoles) {
+				.Ok(_) => {}
+				.Err(_) => return false
+			}
+		}
+		let hasResourceBindings = snap.resourceBindings.Len() > 0
+		var objectGroups = RoleSet.Single(req.object)
+		if hasResourceBindings {
+			match CollectRolesInto(snap.resourceBindings, req.object, req.domain, var objectGroups) {
+				.Ok(_) => {}
+				.Err(_) => return false
+			}
+		}
+
+		var abacEnvOpt: ?expr.Env = .None
+		var populatedMask: U32 = 0u32
+
+		var hasAllow = false
+		var hasDeny = false
+		var hasBest = false
+		var bestPriority: I64 = 0
+		var bestEffect = Effect.Deny
+
+		let ruleCount = snap.rules.Len()
+		var ri: I64 = 0
+		for ri < ruleCount {
+			let rule = snap.rules[ri]
+			let ruleIdx = ri
+			ri += 1
+
+			if !RuleDomainMatches(req.domain, rule.domain) {
+				continue
+			}
+			if !(rule.subject.Len() == 1 && rule.subject.ByteAt(0) == b'*') {
+				if hasRoleBindings {
+					if !subjectRoles.Has(rule.subject) {
+						continue
+					}
+				} else if rule.subject != req.subject {
+					continue
+				}
+			}
+			if !ActionMatchesBytes(reqActBs, rule.action.Bytes()) {
+				continue
+			}
+
+			var objMatched = false
+			let ruleObjBs = rule.object.Bytes()
+			if ruleObjBs.Len() >= 6 && ruleObjBs[0] == b'r' && ruleObjBs[1] == b'e' &&
+					ruleObjBs[2] == b'b' && ruleObjBs[3] == b'a' && ruleObjBs[4] == b'c' &&
+					ruleObjBs[5] == b':' {
+				let relName = rule.object.Slice(6, ruleObjBs.Len())
+				match CheckRelation(snap, req.subject, relName, req.object, req.domain) {
+					.Ok(ok) => {
+						objMatched = ok
+					}
+					.Err(_) => return false
+				}
+			} else if rule.object == req.object || ObjectPatternMatchesBytes(reqObjBs, ruleObjBs) {
+				objMatched = true
+			} else if hasResourceBindings && objectGroups.Has(rule.object) {
+				objMatched = true
+			}
+			if !objMatched {
+				continue
+			}
+
+			if let .Some(prog) = rule.compiled {
+				let neededMask = if ruleIdx < st.abacMasks.Len() {
+					st.abacMasks[ruleIdx]
+				} else {
+					ENV_ALL
+				}
+				let env = match abacEnvOpt {
+					.Some(e) => e
+					.None => {
+						let fresh: expr.Env = [:]
+						abacEnvOpt = .Some(fresh)
+						fresh
+					}
+				}
+				PopulateAbacEnv(env, req, subjectRoles, neededMask, var populatedMask)
+				match prog.Eval(env) {
+					.Ok(val) => {
+						match val {
+							.Bool(condOk) => {
+								if !condOk {
+									continue
+								}
+							}
+							_ => continue
+						}
+					}
+					.Err(_) => continue
+				}
+			}
+
+			match rule.effect {
+				.Allow => {
+					hasAllow = true
+				}
+				.Deny => {
+					hasDeny = true
+					if snap.model.combineStrategy == .DenyOverride {
+						return false
+					}
+				}
+			}
+
+			if !hasBest || rule.priority < bestPriority {
+				hasBest = true
+				bestPriority = rule.priority
+				bestEffect = rule.effect
+			} else if rule.priority == bestPriority {
+				if rule.effect == .Deny && bestEffect != .Deny {
+					bestEffect = .Deny
+				}
+			}
+		}
+
+		match snap.model.combineStrategy {
+			.DenyOverride => !hasDeny && hasAllow
+			.AllowOverride => hasAllow
+			.Priority => hasBest && bestEffect == .Allow
 		}
 	}
 
@@ -318,15 +756,19 @@ def Enforcer {
 		if req.subject.Len() == 0 || req.object.Len() == 0 || req.action.Len() == 0 {
 			return .Err(PolicyError.New(.InvalidRequest, "subject, object, and action must be non-empty"))
 		}
-		if HasControlChar(req.subject) || HasControlChar(req.domain) ||
-				HasControlChar(req.object) || HasControlChar(req.action) {
+		let reqObjBs = req.object.Bytes()
+		let reqActBs = req.action.Bytes()
+		if HasControlCharBytes(req.subject.Bytes()) ||
+				HasControlCharBytes(req.domain.Bytes()) || HasControlCharBytes(reqObjBs) ||
+				HasControlCharBytes(reqActBs) {
 			return .Err(PolicyError.New(.InvalidRequest, "control character in authorization request"))
 		}
-		let snap = self.Snapshot()
+		let st = self.LoadState()
+		let snap = st.snap
 		let trace: List[TraceStep] = []
 
 		// Fail-closed defense against path traversal smuggling in object names.
-		if HasPathTraversal(req.object) {
+		if HasPathTraversalBytes(reqObjBs) {
 			trace.Push(TraceStep{
 				layer: "request"
 				ruleId: ""
@@ -378,21 +820,22 @@ def Enforcer {
 					}
 				}
 				.Err(e) => {
-					trace.Push(TraceStep{
-						layer: "rebac"
-						ruleId: "req:" + req.requiredRelation
-						matched: false
-						effect: "deny"
-						detail: "fail-closed on ReBAC error: " + e.ToString()
-					})
 					return .Err(e)
 				}
 			}
 		}
 
 		// Expand RBAC subject roles and resource groups in `req.domain` (tenant-isolated).
-		let subjectRoles = try CollectRolesInDomain(snap.roleBindings, req.subject, req.domain)
-		let objectGroups = try CollectRolesInDomain(snap.resourceBindings, req.object, req.domain)
+		let hasRoleBindings = snap.roleBindings.Len() > 0
+		var subjectRoles = RoleSet.Single(req.subject)
+		if hasRoleBindings {
+			try CollectRolesInto(snap.roleBindings, req.subject, req.domain, var subjectRoles)
+		}
+		let hasResourceBindings = snap.resourceBindings.Len() > 0
+		var objectGroups = RoleSet.Single(req.object)
+		if hasResourceBindings {
+			try CollectRolesInto(snap.resourceBindings, req.object, req.domain, var objectGroups)
+		}
 		trace.Push(TraceStep{
 			layer: "rbac"
 			ruleId: ""
@@ -402,8 +845,8 @@ def Enforcer {
 				objectGroups.Len().ToString() + " object groups in domain '" + req.domain + "'"
 		})
 
-		var abacEnvBuilt = false
-		var abacEnv: expr.Env = [:]
+		var abacEnvOpt: ?expr.Env = .None
+		var populatedMask: U32 = 0u32
 
 		var hasAllow = false
 		var firstAllowId = ""
@@ -416,32 +859,37 @@ def Enforcer {
 		var bestEffect = Effect.Deny
 		var bestRuleId = ""
 
-		for rule in snap.rules {
+		let ruleCount = snap.rules.Len()
+		var ri: I64 = 0
+		for ri < ruleCount {
+			let rule = snap.rules[ri]
+			let ruleIdx = ri
+			ri += 1
+
 			// 1. Domain match (strict multi-tenant boundary)
 			if !RuleDomainMatches(req.domain, rule.domain) {
 				continue
 			}
 
 			// 2. Subject match (wildcard, exact, or transitive RBAC role in req.domain)
-			var subMatched = false
-			if rule.subject == "*" {
-				subMatched = true
-			} else if let .Some(_) = subjectRoles.Get(rule.subject) {
-				subMatched = true
-			}
-			if !subMatched {
-				continue
+			if !(rule.subject.Len() == 1 && rule.subject.ByteAt(0) == b'*') {
+				if !subjectRoles.Has(rule.subject) {
+					continue
+				}
 			}
 
 			// 3. Action match
-			if !ActionMatches(req.action, rule.action) {
+			if !ActionMatchesBytes(reqActBs, rule.action.Bytes()) {
 				continue
 			}
 
 			// 4. Object match (exact, wildcard/keyMatch2, resource group g2, or `rebac:<relation>`)
 			var objMatched = false
-			if rule.object.StartsWith("rebac:") {
-				let relName = rule.object.Slice(6, rule.object.Len())
+			let ruleObjBs = rule.object.Bytes()
+			if ruleObjBs.Len() >= 6 && ruleObjBs[0] == b'r' && ruleObjBs[1] == b'e' &&
+					ruleObjBs[2] == b'b' && ruleObjBs[3] == b'a' && ruleObjBs[4] == b'c' &&
+					ruleObjBs[5] == b':' {
+				let relName = rule.object.Slice(6, ruleObjBs.Len())
 				match CheckRelation(snap, req.subject, relName, req.object, req.domain) {
 					.Ok(ok) => {
 						objMatched = ok
@@ -454,19 +902,12 @@ def Enforcer {
 						})
 					}
 					.Err(e) => {
-						trace.Push(TraceStep{
-							layer: "rebac"
-							ruleId: rule.id
-							matched: false
-							effect: "deny"
-							detail: "fail-closed on ReBAC error: " + e.ToString()
-						})
 						return .Err(e)
 					}
 				}
-			} else if ObjectPatternMatches(req.object, rule.object) {
+			} else if ObjectPatternMatchesBytes(reqObjBs, ruleObjBs) {
 				objMatched = true
-			} else if let .Some(_) = objectGroups.Get(rule.object) {
+			} else if snap.resourceBindings.Len() > 0 && objectGroups.Has(rule.object) {
 				objMatched = true
 			}
 			if !objMatched {
@@ -475,11 +916,21 @@ def Enforcer {
 
 			// 5. ABAC condition evaluation via precompiled `expr.Program` (fail-closed on error or non-bool)
 			if let .Some(prog) = rule.compiled {
-				if !abacEnvBuilt {
-					abacEnv = BuildAbacEnv(req, subjectRoles)
-					abacEnvBuilt = true
+				let neededMask = if ruleIdx < st.abacMasks.Len() {
+					st.abacMasks[ruleIdx]
+				} else {
+					ENV_ALL
 				}
-				match prog.Eval(abacEnv) {
+				let env = match abacEnvOpt {
+					.Some(e) => e
+					.None => {
+						let fresh: expr.Env = [:]
+						abacEnvOpt = .Some(fresh)
+						fresh
+					}
+				}
+				PopulateAbacEnv(env, req, subjectRoles, neededMask, var populatedMask)
+				match prog.Eval(env) {
 					.Ok(val) => {
 						match val {
 							.Bool(condOk) => {

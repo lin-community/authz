@@ -6,15 +6,223 @@ struct RebacEvalState {
 	visits: I64 = 0
 	cycleHit: Bool = false
 	depthHit: Bool = false
-	cycleDetail: String = ""
+	cycleObj: String = ""
+	cycleRel: String = ""
 }
 
 /// Checks whether `tupleDomain` applies to `reqDomain` without cross-tenant leakage.
+@Inline
+@NoGC
 fun DomainAppliesToBinding(bindingDomain: String, reqDomain: String) -> Bool {
-	if bindingDomain == "*" || bindingDomain == "" {
+	if bindingDomain.Len() == 0 {
+		return true
+	}
+	if bindingDomain.Len() == 1 && bindingDomain.ByteAt(0) == b'*' {
 		return true
 	}
 	bindingDomain == reqDomain
+}
+
+/// Lightweight resolved role/group set: zero-alloc for up to 8 roles (inline stack array),
+/// flat list up to 16 roles, promoting to Map only on large fan-out (>16 roles).
+struct RoleSet {
+	count: I64
+	inline: Array[String, 8]
+	overflow: ?List[String]
+	map: ?Map[String, Bool]
+}
+
+def RoleSet {
+	@Inline
+	fun Single(member: String) -> RoleSet {
+		RoleSet{
+			count: 1
+			inline: [member, "", "", "", "", "", "", ""]
+			overflow: .None
+			map: .None
+		}
+	}
+
+	@Inline
+	fun Len(self) -> I64 {
+		self.count
+	}
+
+	@Inline
+	fun At(self, idx: I64) -> String {
+		if idx < 8 {
+			self.inline[idx]
+		} else {
+			match self.overflow {
+				.Some(ov) => ov[idx - 8]
+				.None => ""
+			}
+		}
+	}
+
+	@Inline
+	fun Has(self, name: String) -> Bool {
+		if self.count == 1 {
+			return self.inline[0] == name
+		}
+		if let .Some(m) = self.map {
+			return m.Has(name)
+		}
+		let inLim = if self.count < 8 { self.count } else { 8 }
+		var i: I64 = 0
+		for i < inLim {
+			if self.inline[i] == name {
+				return true
+			}
+			i += 1
+		}
+		if let .Some(ov) = self.overflow {
+			let on = ov.Len()
+			var j: I64 = 0
+			for j < on {
+				if ov[j] == name {
+					return true
+				}
+				j += 1
+			}
+		}
+		false
+	}
+}
+
+/// Populates `out` in-place with all transitive roles for `member` in `domain`, preserving
+/// exact `MAX_ROLE_DEPTH` & `MAX_ROLE_VISITS` invariants with zero heap allocations for <= 8 roles.
+fun CollectRolesInto(
+	bindings: List[RoleBinding],
+	member: String,
+	domain: String,
+	var out: RoleSet,
+) -> Unit ! PolicyError {
+	out.inline[0] = member
+	out.count = 1
+	out.overflow = .None
+	out.map = .None
+	let bn = bindings.Len()
+	if bn == 0 {
+		return .Ok(.())
+	}
+	// Check if `member` has any outgoing edge before running BFS.
+	var firstEdge: I64 = -1
+	var bi: I64 = 0
+	for bi < bn {
+		let b = bindings[bi]
+		if b.member == member && DomainAppliesToBinding(b.domain, domain) && b.role != member {
+			firstEdge = bi
+			break
+		}
+		bi += 1
+	}
+	if firstEdge < 0 {
+		return .Ok(.())
+	}
+
+	var levelStart: I64 = 0
+	var levelEnd: I64 = 1
+	var depth: I64 = 0
+
+	for levelStart < levelEnd {
+		if depth >= MAX_ROLE_DEPTH {
+			var q = levelStart
+			for q < levelEnd {
+				let cur = if q < 8 {
+					out.inline[q]
+				} else {
+					match out.overflow {
+						.Some(ov) => ov[q - 8]
+						.None => ""
+					}
+				}
+				bi = 0
+				for bi < bn {
+					let b = bindings[bi]
+					if b.member == cur && DomainAppliesToBinding(b.domain, domain) {
+						if !out.Has(b.role) {
+							return .Err(PolicyError.New(
+								.MaxDepthExceeded,
+								"RBAC role hierarchy exceeds MAX_ROLE_DEPTH (" + MAX_ROLE_DEPTH.ToString() + ")",
+							))
+						}
+					}
+					bi += 1
+				}
+				q += 1
+			}
+			break
+		}
+
+		let nextStart = levelEnd
+		var q = levelStart
+		for q < levelEnd {
+			let cur = if q < 8 {
+				out.inline[q]
+			} else {
+				match out.overflow {
+					.Some(ov) => ov[q - 8]
+					.None => ""
+				}
+			}
+			bi = if q == 0 { firstEdge } else { 0 }
+			for bi < bn {
+				let b = bindings[bi]
+				if b.member == cur && DomainAppliesToBinding(b.domain, domain) {
+					if !out.Has(b.role) {
+						if out.count >= MAX_ROLE_VISITS {
+							return .Err(PolicyError.New(
+								.MaxDepthExceeded,
+								"RBAC role expansion exceeds MAX_ROLE_VISITS (" + MAX_ROLE_VISITS.ToString() + ")",
+							))
+						}
+						if out.count < 8 {
+							out.inline[out.count] = b.role
+						} else {
+							match out.overflow {
+								.Some(ov) => ov.Push(b.role)
+								.None => {
+									let ov = List[String].WithCapacity(16)
+									ov.Push(b.role)
+									out.overflow = .Some(ov)
+								}
+							}
+						}
+						out.count += 1
+						match out.map {
+							.Some(m) => m.Set(b.role, true)
+							.None => {
+								if out.count > 16 {
+									let m: Map[String, Bool] = [:]
+									var k: I64 = 0
+									for k < 8 {
+										m.Set(out.inline[k], true)
+										k += 1
+									}
+									if let .Some(ov) = out.overflow {
+										var j: I64 = 0
+										for j < ov.Len() {
+											m.Set(ov[j], true)
+											j += 1
+										}
+									}
+									out.map = .Some(m)
+								}
+							}
+						}
+					}
+				}
+				bi += 1
+			}
+			q += 1
+		}
+		levelStart = nextStart
+		levelEnd = out.count
+		depth += 1
+	}
+
+	.Ok(.())
 }
 
 /// Resolves all transitive roles for `member` inside `domain`, guarding against cycles and `MAX_ROLE_DEPTH`.
@@ -23,64 +231,32 @@ pub fun CollectRolesInDomain(
 	member: String,
 	domain: String,
 ) -> Map[String, Bool] ! PolicyError {
+	var rs = RoleSet.Single(member)
+	try CollectRolesInto(bindings, member, domain, var rs)
+	if let .Some(m) = rs.map {
+		return .Ok(m)
+	}
 	let roles: Map[String, Bool] = [:]
-	roles.Set(member, true)
-	var frontier: List[String] = [member]
-	var depth: I64 = 0
-	for frontier.Len() > 0 {
-		if depth >= MAX_ROLE_DEPTH {
-			// Check if any further edge exists from frontier; if so, fail-closed on excessive depth.
-			for cur in frontier {
-				for b in bindings {
-					if b.member == cur && DomainAppliesToBinding(b.domain, domain) {
-						if let .None = roles.Get(b.role) {
-							return .Err(PolicyError.New(
-								.MaxDepthExceeded,
-								"RBAC role hierarchy exceeds MAX_ROLE_DEPTH (" + MAX_ROLE_DEPTH.ToString() + ")",
-							))
-						}
-					}
-				}
-			}
-			break
-		}
-		let next: List[String] = []
-		for cur in frontier {
-			for b in bindings {
-				if b.member == cur && DomainAppliesToBinding(b.domain, domain) {
-					if let .None = roles.Get(b.role) {
-						if roles.Len() >= MAX_ROLE_VISITS {
-							return .Err(PolicyError.New(
-								.MaxDepthExceeded,
-								"RBAC role expansion exceeds MAX_ROLE_VISITS (" + MAX_ROLE_VISITS.ToString() + ")",
-							))
-						}
-						roles.Set(b.role, true)
-						next.Push(b.role)
-					}
-				}
-			}
-		}
-		frontier = next
-		depth += 1
+	var i: I64 = 0
+	for i < rs.count {
+		roles.Set(rs.At(i), true)
+		i += 1
 	}
 	.Ok(roles)
 }
 
-fun ParseUsersetSubject(s: String) -> ?struct(String, String) {
-	var hashIdx = -1
-	var i = 0
-	for i < s.Len() {
-		if s.ByteAt(i) == b'#' {
-			hashIdx = i
-			break
+@Inline
+@NoGC
+fun FindUsersetHash(bs: Slice[U8]) -> I64 {
+	let n = bs.Len()
+	var i: I64 = 0
+	for i < n {
+		if bs[i] == b'#' {
+			return i
 		}
 		i += 1
 	}
-	if hashIdx <= 0 || hashIdx + 1 >= s.Len() {
-		return .None
-	}
-	.Some(.(s.Slice(0, hashIdx), s.Slice(hashIdx + 1, s.Len())))
+	-1
 }
 
 fun CheckRebacRecursive(
@@ -90,7 +266,8 @@ fun CheckRebacRecursive(
 	object: String,
 	domain: String,
 	depth: I64,
-	var activeStack: Map[String, Bool],
+	var stackObj: Array[String, 18],
+	var stackRel: Array[String, 18],
 	var state: RebacEvalState,
 ) -> Bool {
 	if depth > MAX_REBAC_DEPTH {
@@ -102,34 +279,56 @@ fun CheckRebacRecursive(
 		state.depthHit = true
 		return false
 	}
-	let key = object + "#" + relation + "@" + domain
-	if let .Some(inStack) = activeStack.Get(key) {
-		if inStack {
+	var si: I64 = 0
+	for si < depth {
+		if stackObj[si] == object && stackRel[si] == relation {
 			state.cycleHit = true
-			state.cycleDetail = "cycle detected at " + key
+			state.cycleObj = object
+			state.cycleRel = relation
 			return false
 		}
+		si += 1
 	}
-	activeStack.Set(key, true)
+	stackObj[depth] = object
+	stackRel[depth] = relation
 
 	// 1. Direct tuple match & userset indirection (e.g. `group:eng#member` -> relation -> object).
-	for t in snap.relations {
+	let rLen = snap.relations.Len()
+	var ri: I64 = 0
+	for ri < rLen {
+		let t = snap.relations[ri]
 		if t.object == object && t.relation == relation && DomainAppliesToBinding(t.domain, domain) {
-			if t.subject == subject || t.subject == "*" {
-				activeStack.Set(key, false)
+			if t.subject == subject || (t.subject.Len() == 1 && t.subject.ByteAt(0) == b'*') {
 				return true
 			}
-			if let .Some(us) = ParseUsersetSubject(t.subject) {
-				if CheckRebacRecursive(snap, subject, us.1, us.0, domain, depth + 1, var activeStack, var state) {
-					activeStack.Set(key, false)
+			let sbs = t.subject.Bytes()
+			let hashIdx = FindUsersetHash(sbs)
+			if hashIdx > 0 && hashIdx + 1 < sbs.Len() {
+				let usObj = t.subject.Slice(0, hashIdx)
+				let usRel = t.subject.Slice(hashIdx + 1, sbs.Len())
+				if CheckRebacRecursive(
+						snap,
+						subject,
+						usRel,
+						usObj,
+						domain,
+						depth + 1,
+						var stackObj,
+						var stackRel,
+						var state,
+					) {
 					return true
 				}
 			}
 		}
+		ri += 1
 	}
 
 	// 2. Relation implications (e.g. `owner` implies `editor`, `editor` implies `viewer`).
-	for imp in snap.implications {
+	let iLen = snap.implications.Len()
+	var ii: I64 = 0
+	for ii < iLen {
+		let imp = snap.implications[ii]
 		if imp.implies == relation {
 			if CheckRebacRecursive(
 					snap,
@@ -138,22 +337,26 @@ fun CheckRebacRecursive(
 					object,
 					domain,
 					depth + 1,
-					var activeStack,
+					var stackObj,
+					var stackRel,
 					var state,
 				) {
-				activeStack.Set(key, false)
 				return true
 			}
 		}
+		ii += 1
 	}
 
 	// 3. Parent object inheritance (`tuple-to-userset`):
-	//    If `(parentObj, parentRelation, object)` OR `(object, parentRelation, parentObj)`:
-	//    Canonical Zanzibar convention: tuple `(parentObj, parentRel, childObj)` or `(childObj, parentRel, parentObj)`.
-	//    Here we follow `r, <childObj>, parent, <parentObj>` (subject = child, relation = parent, object = parent).
-	for inh in snap.inheritRules {
+	//    `r, <childObj>, parent, <parentObj>` (subject = child, relation = parent, object = parent).
+	let hLen = snap.inheritRules.Len()
+	var hi: I64 = 0
+	for hi < hLen {
+		let inh = snap.inheritRules[hi]
 		if inh.targetPerm == relation {
-			for t in snap.relations {
+			ri = 0
+			for ri < rLen {
+				let t = snap.relations[ri]
 				if t.subject == object && t.relation == inh.parentRelation &&
 						DomainAppliesToBinding(t.domain, domain) {
 					if CheckRebacRecursive(
@@ -163,18 +366,19 @@ fun CheckRebacRecursive(
 							t.object,
 							domain,
 							depth + 1,
-							var activeStack,
+							var stackObj,
+							var stackRel,
 							var state,
 						) {
-						activeStack.Set(key, false)
 						return true
 					}
 				}
+				ri += 1
 			}
 		}
+		hi += 1
 	}
 
-	activeStack.Set(key, false)
 	false
 }
 
@@ -193,14 +397,19 @@ pub fun CheckRelation(
 	if subject.Len() == 0 || relation.Len() == 0 || object.Len() == 0 {
 		return .Err(PolicyError.New(.InvalidRequest, "ReBAC subject, relation, and object must be non-empty"))
 	}
-	var activeStack: Map[String, Bool] = [:]
+	var stackObj: Array[String, 18] = [
+		"", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "",
+	]
+	var stackRel: Array[String, 18] = [
+		"", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "",
+	]
 	var state = RebacEvalState{}
-	let ok = CheckRebacRecursive(snap, subject, relation, object, domain, 0, var activeStack, var state)
+	let ok = CheckRebacRecursive(snap, subject, relation, object, domain, 0, var stackObj, var stackRel, var state)
 	if ok {
 		return .Ok(true)
 	}
 	if state.cycleHit {
-		return .Err(PolicyError.New(.CycleDetected, state.cycleDetail))
+		return .Err(PolicyError.New(.CycleDetected, "cycle detected at " + state.cycleObj + "#" + state.cycleRel + "@" + domain))
 	}
 	if state.depthHit {
 		return .Err(PolicyError.New(

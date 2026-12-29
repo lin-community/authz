@@ -153,15 +153,22 @@ pub struct AuthDecision {
 	pub trace: List[TraceStep] = []
 }
 
-/// Validates that a string contains no ASCII control characters (prevents header/CSV/key smuggling).
-pub fun HasControlChar(s: String) -> Bool {
-	var i = 0
-	for i < s.Len() {
-		let b = s.ByteAt(i)
+@Inline
+@NoGC
+fun HasControlCharBytes(bs: Slice[U8]) -> Bool {
+	let n = bs.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = bs[i]
 		if b < 0x20u8 || b == 0x7Fu8 {
 			return true
 		}
 		i += 1
 	}
 	false
+}
+
+/// Validates that a string contains no ASCII control characters (prevents header/CSV/key smuggling).
+pub fun HasControlChar(s: String) -> Bool {
+	HasControlCharBytes(s.Bytes())
 }
