@@ -597,3 +597,353 @@ fun TestAdversarialModelConfUsersetCycleAndExprLimits(t: ^testing.Test) {
 		"expr step limit exhaustion must fail-closed",
 	)
 }
+
+@Test
+fun TestDefaultDenyWildcardBoundariesAndMultiTenantIsolation(t: ^testing.Test) {
+	// 1. Empty enforcer defaults to Deny (fail-closed)
+	let emptyEnf = match PolicyBuilder.New().BuildEnforcer() {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let dEmpty = match emptyEnf.Enforce(AuthRequest{
+		subject: "root"
+		domain: "tenant_a"
+		object: "/anything"
+		action: "read"
+	}) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(!dEmpty.allowed, "empty enforcer must default-deny")
+
+	// 2. Wildcard scope boundaries, /:param/*, dot-segment deny-bypass, and multi-tenant isolation
+	let enf = match PolicyBuilder.New()
+		.WithCombineStrategy(.DenyOverride)
+		.AddRoleInDomain("admin_a", "admin", "tenant_a")
+		.AddRoleInDomain("admin_b", "admin", "tenant_b")
+		.Allow("a-v1", "admin", "tenant_a", "/api/v1/*", "read|write", "")
+		.Deny("a-secret", "admin", "tenant_a", "/api/v1/secret", "*", "")
+		.Allow("a-param", "admin", "tenant_a", "/tenants/:id/*", "read", "")
+		.Allow("b-v1", "admin", "tenant_b", "/api/v1/*", "read|write", "")
+		.BuildEnforcer() {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	// Tenant A admin accesses Tenant A /api/v1/orders -> ALLOWED
+	t.Assert(enf.IsAllowed(AuthRequest{
+		subject: "admin_a"
+		domain: "tenant_a"
+		object: "/api/v1/orders"
+		action: "read"
+	}))
+	// Tenant A admin MUST NOT access Tenant B resources -> DENIED
+	t.Assert(!enf.IsAllowed(AuthRequest{
+		subject: "admin_a"
+		domain: "tenant_b"
+		object: "/api/v1/orders"
+		action: "read"
+	}))
+	// Tenant A explicit deny overrides allow on /api/v1/secret -> DENIED
+	t.Assert(!enf.IsAllowed(AuthRequest{
+		subject: "admin_a"
+		domain: "tenant_a"
+		object: "/api/v1/secret"
+		action: "read"
+	}))
+	// Tenant A deny does NOT affect Tenant B admin on /api/v1/secret -> ALLOWED
+	t.Assert(enf.IsAllowed(AuthRequest{
+		subject: "admin_b"
+		domain: "tenant_b"
+		object: "/api/v1/secret"
+		action: "read"
+	}))
+
+	// Wildcard prefix boundary: /api/v1/* MUST NOT match /api/v10/orders or /api/v1-admin
+	t.Assert(!enf.IsAllowed(AuthRequest{
+		subject: "admin_a"
+		domain: "tenant_a"
+		object: "/api/v10/orders"
+		action: "read"
+	}))
+	t.Assert(!enf.IsAllowed(AuthRequest{
+		subject: "admin_a"
+		domain: "tenant_a"
+		object: "/api/v1-admin"
+		action: "read"
+	}))
+
+	// Combined /:param/* pattern boundary checks
+	t.Assert(enf.IsAllowed(AuthRequest{
+		subject: "admin_a"
+		domain: "tenant_a"
+		object: "/tenants/t1/docs/report"
+		action: "read"
+	}))
+	t.Assert(!enf.IsAllowed(AuthRequest{
+		subject: "admin_a"
+		domain: "tenant_a"
+		object: "/tenants//docs/report"
+		action: "read"
+	}))
+	t.Assert(!enf.IsAllowed(AuthRequest{
+		subject: "admin_a"
+		domain: "tenant_a"
+		object: "/other/t1/docs/report"
+		action: "read"
+	}))
+
+	// Action pipe boundary: "read|write" MUST NOT match literal "read|write" or "delete"
+	t.Assert(!enf.IsAllowed(AuthRequest{
+		subject: "admin_a"
+		domain: "tenant_a"
+		object: "/api/v1/orders"
+		action: "read|write"
+	}))
+	t.Assert(!enf.IsAllowed(AuthRequest{
+		subject: "admin_a"
+		domain: "tenant_a"
+		object: "/api/v1/orders"
+		action: "delete"
+	}))
+
+	// Dot-segment / encoded backslash / encoded NUL bypass against explicit deny rule -> DENIED
+	t.Assert(!enf.IsAllowed(AuthRequest{
+		subject: "admin_a"
+		domain: "tenant_a"
+		object: "/api/v1/./secret"
+		action: "read"
+	}))
+	t.Assert(!enf.IsAllowed(AuthRequest{
+		subject: "admin_a"
+		domain: "tenant_a"
+		object: "/api/v1/%5csecret"
+		action: "read"
+	}))
+	t.Assert(!enf.IsAllowed(AuthRequest{
+		subject: "admin_a"
+		domain: "tenant_a"
+		object: "/api/v1/secret%00"
+		action: "read"
+	}))
+
+	// Control characters in snapshot bindings must be rejected fail-closed at build time
+	match PolicyBuilder.New().AddRoleInDomain("alice\r\n", "admin", "tenant_a").BuildEnforcer() {
+		.Ok(_) => t.Fail("control char in role binding must fail")
+		.Err(e) => t.Equal(e.kind.ToString(), "SnapshotError")
+	}
+}
+
+@Test
+fun TestCyclicAndDeepRbacRoleHierarchyDosGuards(t: ^testing.Test) {
+	// 1. Direct self-loop and 3-cycle in RBAC roles + g2 resource groups terminate cleanly
+	let cycEnf = match PolicyBuilder.New()
+		.AddRoleInDomain("alice", "r1", "t1")
+		.AddRoleInDomain("r1", "r1", "t1")
+		.AddRoleInDomain("r1", "r2", "t1")
+		.AddRoleInDomain("r2", "r3", "t1")
+		.AddRoleInDomain("r3", "r1", "t1")
+		.AddResourceRole("/doc/1", "g1", "t1")
+		.AddResourceRole("g1", "g2", "t1")
+		.AddResourceRole("g2", "g1", "t1")
+		.Allow("a1", "r3", "t1", "g2", "read", "")
+		.Deny("d1", "r2", "t1", "g1", "delete", "")
+		.BuildEnforcer() {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(cycEnf.IsAllowed(AuthRequest{
+		subject: "alice"
+		domain: "t1"
+		object: "/doc/1"
+		action: "read"
+	}))
+	t.Assert(!cycEnf.IsAllowed(AuthRequest{
+		subject: "alice"
+		domain: "t1"
+		object: "/doc/1"
+		action: "delete"
+	}))
+
+	// 2. RBAC role chain exceeding MAX_ROLE_DEPTH (16) fails closed with MaxDepthExceeded
+	var deepB = PolicyBuilder.New().Allow("allow-top", "role18", "t1", "/x", "read", "")
+	deepB = deepB.AddRoleInDomain("bob", "role0", "t1")
+	var i = 0
+	for i < 18 {
+		deepB = deepB.AddRoleInDomain("role" + i.ToString(), "role" + (i + 1).ToString(), "t1")
+		i += 1
+	}
+	let deepEnf = match deepB.BuildEnforcer() {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	match deepEnf.Enforce(AuthRequest{
+		subject: "bob"
+		domain: "t1"
+		object: "/x"
+		action: "read"
+	}) {
+		.Ok(_) => t.Fail("expected MaxDepthExceeded on 18-hop RBAC role chain")
+		.Err(e) => t.Equal(e.kind.ToString(), "MaxDepthExceeded")
+	}
+	t.Assert(!deepEnf.IsAllowed(AuthRequest{
+		subject: "bob"
+		domain: "t1"
+		object: "/x"
+		action: "read"
+	}))
+
+	// 3. ReBAC implication cycle (a -> b -> a) fails closed with CycleDetected
+	let impCyc = match PolicyBuilder.New().AddImplication("a", "b").AddImplication("b", "a").BuildEnforcer() {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	match impCyc.CheckRelation("user:eve", "a", "doc:1", "t1") {
+		.Ok(_) => t.Fail("expected CycleDetected on cyclic relation implications")
+		.Err(e) => t.Equal(e.kind.ToString(), "CycleDetected")
+	}
+}
+
+@Test
+@When(BuildTarget.HAS_THREADS)
+fun TestConcurrentEnforceAndAtomicHotReloadRace(t: ^testing.Test) {
+	let csvV1 = """
+		p, admin, tenant_a, /api/v1/*, read|write, allow, "attrs.active == true", 100, a-allow
+		p, admin, tenant_a, /api/v1/secret, *, deny, "", 10, a-deny
+		p, viewer, tenant_b, /api/v1/public, read, allow, "", 100, b-allow
+		g, alice, admin, tenant_a
+		g, bob, viewer, tenant_b
+		r, user:alice, owner, doc:1, tenant_a
+		ri, owner, viewer
+
+		"""
+	let csvV2 = """
+		p, admin, tenant_a, /api/v1/*, read|write, allow, "attrs.active == true", 100, a-allow-v2
+		p, admin, tenant_a, /api/v1/secret, *, deny, "", 10, a-deny-v2
+		p, viewer, tenant_b, /api/v1/public, read, allow, "", 100, b-allow-v2
+		g, alice, admin, tenant_a
+		g, bob, viewer, tenant_b
+		r, user:alice, owner, doc:1, tenant_a
+		ri, owner, viewer
+
+		"""
+	let enf = match Enforcer.FromConfAndCsv(SAMPLE_MODEL_CONF, csvV1) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	let tasks: List[Task[Bool]] = []
+	// 1 writer coroutine hot-reloading snapshots while readers enforce concurrently
+	tasks.Push(spawn {
+		var ok = true
+		var i = 0
+		for i < 40 {
+			let payload = if i % 2 == 0 { csvV2 } else { csvV1 }
+			match enf.ReloadCsv(payload) {
+				.Ok(_) => {}
+				.Err(_) => {
+					ok = false
+				}
+			}
+			// Also attempt an invalid reload that must not corrupt live snapshot
+			match enf.ReloadCsv("p, admin, tenant_a, /x, read, allow, \"attrs.active == ") {
+				.Ok(_) => {
+					ok = false
+				}
+				.Err(_) => {}
+			}
+			i += 1
+		}
+		ok
+	})
+
+	// 7 reader coroutines hammering RBAC + ABAC + ReBAC + multi-tenant deny checks
+	var r = 0
+	for r < 7 {
+		tasks.Push(spawn {
+			var ok = true
+			let attrs: Map[String, expr.ExprValue] = [:]
+			attrs.Set("active", .Bool(true))
+			var i = 0
+			for i < 150 {
+				if !enf.IsAllowed(AuthRequest{
+						subject: "alice"
+						domain: "tenant_a"
+						object: "/api/v1/orders"
+						action: "write"
+						attrs: attrs
+					}) {
+					ok = false
+				}
+				if enf.IsAllowed(AuthRequest{
+						subject: "alice"
+						domain: "tenant_a"
+						object: "/api/v1/secret"
+						action: "read"
+						attrs: attrs
+					}) {
+					ok = false
+				}
+				if enf.IsAllowed(AuthRequest{
+						subject: "alice"
+						domain: "tenant_b"
+						object: "/api/v1/public"
+						action: "read"
+						attrs: attrs
+					}) {
+					ok = false
+				}
+				if !enf.IsAllowed(AuthRequest{
+						subject: "bob"
+						domain: "tenant_b"
+						object: "/api/v1/public"
+						action: "read"
+					}) {
+					ok = false
+				}
+				match enf.CheckRelation("user:alice", "viewer", "doc:1", "tenant_a") {
+					.Ok(v) => {
+						if !v {
+							ok = false
+						}
+					}
+					.Err(_) => {
+						ok = false
+					}
+				}
+				i += 1
+			}
+			ok
+		})
+		r += 1
+	}
+
+	var allOk = true
+	for task in tasks {
+		if !task.Join() {
+			allOk = false
+		}
+	}
+	t.Assert(allOk, "all 8 concurrent enforcement + hot-reload coroutines must pass race-free")
+}

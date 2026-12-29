@@ -4,7 +4,7 @@ import expr
 import std.strings
 import std.sync
 
-/// Rejects path traversal segments (`..` or `\`) in slash-delimited resource paths.
+/// Rejects path traversal segments (`..`, `.`, `\`, `//`, encoded `%2e`/`%2f`/`%5c`/`%00`) in resource paths.
 fun HasPathTraversal(obj: String) -> Bool {
 	if obj.Contains("\\") || obj.Contains("//") {
 		return true
@@ -12,13 +12,17 @@ fun HasPathTraversal(obj: String) -> Bool {
 	if obj == ".." || obj.StartsWith("../") || obj.EndsWith("/..") || obj.Contains("/../") {
 		return true
 	}
-	if obj.Contains("%2e") || obj.Contains("%2E") || obj.Contains("%2f") || obj.Contains("%2F") {
+	if obj == "." || obj.StartsWith("./") || obj.EndsWith("/.") || obj.Contains("/./") {
+		return true
+	}
+	if obj.Contains("%2e") || obj.Contains("%2E") || obj.Contains("%2f") ||
+			obj.Contains("%2F") || obj.Contains("%5c") || obj.Contains("%5C") || obj.Contains("%00") {
 		return true
 	}
 	false
 }
 
-/// Matches a request object against a policy object pattern (exact, `*`, prefix `/*`, or `:param` segment).
+/// Matches a request object against a policy object pattern (exact, `*`, prefix `/*`, `:param`, or combined `/:param/*`).
 fun ObjectPatternMatches(reqObj: String, pat: String) -> Bool {
 	if pat == "*" {
 		return true
@@ -26,21 +30,30 @@ fun ObjectPatternMatches(reqObj: String, pat: String) -> Bool {
 	if reqObj == pat {
 		return true
 	}
-	if pat.EndsWith("/*") {
-		let prefix = pat.Slice(0, pat.Len() - 1) // keeps trailing '/'
-		if reqObj.StartsWith(prefix) {
-			return true
-		}
-		// Also match exact base without trailing slash if prefix is `/docs/` and reqObj is `/docs`
-		let base = pat.Slice(0, pat.Len() - 2)
-		if base.Len() > 0 && reqObj == base {
-			return true
-		}
-		return false
-	}
 	if pat.Contains("/:") {
 		let rSegs = reqObj.Split("/")
 		let pSegs = pat.Split("/")
+		let trailingWildcard = pSegs.Len() > 0 && pSegs[pSegs.Len() - 1] == "*"
+		if trailingWildcard {
+			let fixedCount = pSegs.Len() - 1
+			if rSegs.Len() < fixedCount {
+				return false
+			}
+			var i = 0
+			for i < fixedCount {
+				let ps = pSegs[i]
+				let rs = rSegs[i]
+				if ps.StartsWith(":") {
+					if rs.Len() == 0 {
+						return false
+					}
+				} else if ps != rs {
+					return false
+				}
+				i += 1
+			}
+			return true
+		}
 		if rSegs.Len() != pSegs.Len() {
 			return false
 		}
@@ -59,12 +72,24 @@ fun ObjectPatternMatches(reqObj: String, pat: String) -> Bool {
 		}
 		return true
 	}
+	if pat.EndsWith("/*") {
+		let prefix = pat.Slice(0, pat.Len() - 1) // keeps trailing '/'
+		if reqObj.StartsWith(prefix) {
+			return true
+		}
+		// Also match exact base without trailing slash if prefix is `/docs/` and reqObj is `/docs`
+		let base = pat.Slice(0, pat.Len() - 2)
+		if base.Len() > 0 && reqObj == base {
+			return true
+		}
+		return false
+	}
 	false
 }
 
 /// Matches request action against policy action (`*`, exact, or `|`-delimited action set like `read|write`).
 fun ActionMatches(reqAct: String, patAct: String) -> Bool {
-	if patAct == "*" || reqAct == patAct {
+	if patAct == "*" {
 		return true
 	}
 	if patAct.Contains("|") {
@@ -74,8 +99,9 @@ fun ActionMatches(reqAct: String, patAct: String) -> Bool {
 				return true
 			}
 		}
+		return false
 	}
-	false
+	reqAct == patAct
 }
 
 /// Strict multi-tenant domain match: a rule with `domain == "*"` applies across tenants,

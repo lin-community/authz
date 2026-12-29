@@ -8,6 +8,9 @@ pub const MAX_REBAC_DEPTH: I64 = 16
 /// Hard recursion/traversal depth ceiling for RBAC role & resource hierarchy resolution.
 pub const MAX_ROLE_DEPTH: I64 = 16
 
+/// Maximum distinct role identities resolved per RBAC evaluation (fan-out DoS ceiling).
+pub const MAX_ROLE_VISITS: I64 = 4096
+
 /// Maximum visited graph states per ReBAC evaluation to defend against fan-out / cycle DoS.
 pub const MAX_REBAC_VISITS: I64 = 512
 

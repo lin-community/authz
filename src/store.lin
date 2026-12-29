@@ -67,15 +67,52 @@ pub fun CompileSnapshot(
 			compiled: prog
 		})
 	}
+	let cleanRoles: List[RoleBinding] = []
+	for b in roleBindings {
+		if HasControlChar(b.member) || HasControlChar(b.role) || HasControlChar(b.domain) {
+			return .Err(PolicyError.New(.SnapshotError, "control character in role binding"))
+		}
+		cleanRoles.Push(b)
+	}
+	let cleanRes: List[RoleBinding] = []
+	for b in resourceBindings {
+		if HasControlChar(b.member) || HasControlChar(b.role) || HasControlChar(b.domain) {
+			return .Err(PolicyError.New(.SnapshotError, "control character in resource binding"))
+		}
+		cleanRes.Push(b)
+	}
+	let cleanRels: List[RelationTuple] = []
+	for rel in relations {
+		if HasControlChar(rel.subject) || HasControlChar(rel.relation) ||
+				HasControlChar(rel.object) || HasControlChar(rel.domain) {
+			return .Err(PolicyError.New(.SnapshotError, "control character in relation tuple"))
+		}
+		cleanRels.Push(rel)
+	}
+	let cleanImps: List[RelationImplication] = []
+	for imp in implications {
+		if HasControlChar(imp.relation) || HasControlChar(imp.implies) {
+			return .Err(PolicyError.New(.SnapshotError, "control character in relation implication"))
+		}
+		cleanImps.Push(imp)
+	}
+	let cleanInhs: List[InheritRule] = []
+	for inh in inheritRules {
+		if HasControlChar(inh.parentRelation) || HasControlChar(inh.targetPerm) ||
+				HasControlChar(inh.requiredParentPerm) {
+			return .Err(PolicyError.New(.SnapshotError, "control character in inheritance rule"))
+		}
+		cleanInhs.Push(inh)
+	}
 	.Ok(PolicySnapshot{
 		version: version
 		model: model
 		rules: compiledRules
-		roleBindings: roleBindings
-		resourceBindings: resourceBindings
-		relations: relations
-		implications: implications
-		inheritRules: inheritRules
+		roleBindings: cleanRoles
+		resourceBindings: cleanRes
+		relations: cleanRels
+		implications: cleanImps
+		inheritRules: cleanInhs
 		exprLimits: exprLimits
 	})
 }

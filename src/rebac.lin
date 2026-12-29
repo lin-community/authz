@@ -49,6 +49,12 @@ pub fun CollectRolesInDomain(
 			for b in bindings {
 				if b.member == cur && DomainAppliesToBinding(b.domain, domain) {
 					if let .None = roles.Get(b.role) {
+						if roles.Len() >= MAX_ROLE_VISITS {
+							return .Err(PolicyError.New(
+								.MaxDepthExceeded,
+								"RBAC role expansion exceeds MAX_ROLE_VISITS (" + MAX_ROLE_VISITS.ToString() + ")",
+							))
+						}
 						roles.Set(b.role, true)
 						next.Push(b.role)
 					}
