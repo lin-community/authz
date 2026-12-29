@@ -1,0 +1,164 @@
+//! Core authorization domain types: RBAC, Multi-Tenant Domains, ABAC, ReBAC, Combiners, and Audit Trace.
+
+import expr
+
+/// Hard recursion/traversal depth ceiling for ReBAC graph resolution.
+pub const MAX_REBAC_DEPTH: I64 = 16
+
+/// Hard recursion/traversal depth ceiling for RBAC role & resource hierarchy resolution.
+pub const MAX_ROLE_DEPTH: I64 = 16
+
+/// Maximum visited graph states per ReBAC evaluation to defend against fan-out / cycle DoS.
+pub const MAX_REBAC_VISITS: I64 = 512
+
+/// Maximum policy rules accepted in a single snapshot.
+pub const MAX_POLICY_RULES: I64 = 100000
+
+/// Policy evaluation effect.
+pub enum Effect {
+	Allow
+	Deny
+}
+
+def Effect: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.Allow => "allow"
+			.Deny => "deny"
+		}
+	}
+}
+
+/// Strategy used to combine multiple matching policy rules.
+pub enum CombineStrategy {
+	/// Any matching `Deny` overrides all `Allow` rules (fail-closed default).
+	DenyOverride
+	/// Any matching `Allow` overrides `Deny` rules; defaults to `Deny` if none match.
+	AllowOverride
+	/// Lowest numeric `priority` wins; on equal priority `Deny` beats `Allow`.
+	Priority
+}
+
+def CombineStrategy: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.DenyOverride => "deny-override"
+			.AllowOverride => "allow-override"
+			.Priority => "priority"
+		}
+	}
+}
+
+/// Single RBAC/ABAC authorization policy rule with optional precompiled `expr.Program`.
+pub struct PolicyRule {
+	pub id: String = ""
+	pub effect: Effect = .Allow
+	pub subject: String = ""
+	pub domain: String = "*"
+	pub object: String = ""
+	pub action: String = ""
+	pub conditionExpr: String = ""
+	pub priority: I64 = 100
+	pub compiled: ?expr.Program = .None
+}
+
+/// Role inheritance or subject-to-role binding (`g` or `g2`).
+pub struct RoleBinding {
+	pub member: String
+	pub role: String
+	pub domain: String = "*"
+}
+
+/// Zanzibar-style ReBAC relation tuple `(subject, relation, object)` scoped to a tenant `domain`.
+pub struct RelationTuple {
+	pub subject: String
+	pub relation: String
+	pub object: String
+	pub domain: String = "*"
+}
+
+/// Direct relation implication (e.g. `owner` implies `editor`).
+pub struct RelationImplication {
+	pub relation: String
+	pub implies: String
+}
+
+/// Parent-object inheritance rule (e.g. if `object` has `parentRelation` pointing to `parentObj`,
+/// and `subject` has `requiredParentPerm` on `parentObj`, then `subject` has `targetPerm` on `object`).
+pub struct InheritRule {
+	pub parentRelation: String
+	pub targetPerm: String
+	pub requiredParentPerm: String
+}
+
+/// Parsed Casbin-compatible model configuration (`.conf`).
+pub struct ModelConfig {
+	pub requestDef: List[String]
+	pub policyDef: List[String]
+	pub roleDefs: Map[String, String]
+	pub policyEffectExpr: String = "!some(where (p.eft == deny))"
+	pub matcherExpr: String = "g(r.sub, p.sub, r.dom) && r.dom == p.dom && keyMatch2(r.obj, p.obj) && r.act == p.act"
+	pub combineStrategy: CombineStrategy = .DenyOverride
+	pub hasDomain: Bool = true
+}
+
+def ModelConfig {
+	/// Default multi-tenant RBAC + ABAC + ReBAC deny-override model.
+	pub fun Default() -> ModelConfig {
+		let roles: Map[String, String] = [:]
+		roles.Set("g", "_, _, _")
+		roles.Set("g2", "_, _, _")
+		ModelConfig{
+			requestDef: ["sub", "dom", "obj", "act"]
+			policyDef: ["sub", "dom", "obj", "act", "eft", "cond", "priority"]
+			roleDefs: roles
+			policyEffectExpr: "!some(where (p.eft == deny))"
+			matcherExpr: "g(r.sub, p.sub, r.dom) && r.dom == p.dom && keyMatch2(r.obj, p.obj) && r.act == p.act"
+			combineStrategy: .DenyOverride
+			hasDomain: true
+		}
+	}
+}
+
+/// Authorization evaluation input.
+pub struct AuthRequest {
+	pub subject: String
+	pub domain: String = "*"
+	pub object: String
+	pub action: String
+	pub attrs: Map[String, expr.ExprValue] = [:]
+	/// Optional ReBAC relation required in addition to (or as part of) authorization.
+	pub requiredRelation: String = ""
+}
+
+/// Single step in the authorization decision audit trace.
+pub struct TraceStep {
+	pub layer: String
+	pub ruleId: String
+	pub matched: Bool
+	pub effect: String
+	pub detail: String
+}
+
+/// Structured authorization outcome with audit trace and snapshot version.
+pub struct AuthDecision {
+	pub allowed: Bool
+	pub matchedRuleId: String = ""
+	pub effect: Effect = .Deny
+	pub reason: String = ""
+	pub snapshotVersion: I64 = 0
+	pub trace: List[TraceStep] = []
+}
+
+/// Validates that a string contains no ASCII control characters (prevents header/CSV/key smuggling).
+pub fun HasControlChar(s: String) -> Bool {
+	var i = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b < 0x20u8 || b == 0x7Fu8 {
+			return true
+		}
+		i += 1
+	}
+	false
+}

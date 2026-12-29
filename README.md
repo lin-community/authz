@@ -1,0 +1,58 @@
+# policy-auth
+
+Pure-Lin unified authorization engine combining **RBAC**, **Multi-Tenant Domain isolation**, **ABAC** (powered by `lin-community/expr` bounded bytecode VM), and **ReBAC** relation graphs with cycle & depth protection (`MAX_REBAC_DEPTH = 16`).
+
+## Features
+
+- **Unified Access Control Models**:
+  - **RBAC**: Transitive role inheritance (`g, user, role, domain`) and resource groups (`g2, resource, group, domain`) with strict tenant boundary enforcement and cycle detection.
+  - **Multi-Tenant Domains**: Explicit tenant scoping on policies, role bindings, and ReBAC tuples; prevents cross-tenant privilege escalation.
+  - **ABAC**: Pre-compiled `expr.Program` conditions evaluated inside hard CPU/memory/depth limits (`expr.ExprLimits`), failing closed on non-boolean results or runtime errors.
+  - **ReBAC**: Zanzibar-style relation tuples (`r, subject, relation, object, domain`), relation implications (`owner -> editor -> viewer`), userset indirection (`group:eng#member`), and parent inheritance (`doc -> parent -> folder`) guarded by `MAX_REBAC_DEPTH = 16` and visited-set cycle detection.
+- **Casbin-Compatible Loaders & Fluent Builder**:
+  - Load `.conf` model definitions and `.csv` policy tables (`p`, `g`, `g2`, `r`, `ri`, `rh`), or compose policies programmatically via `PolicyBuilder`.
+- **Policy Combiners & Decision Audit Trace**:
+  - `DenyOverride` (fail-closed default), `AllowOverride`, and `Priority` (lowest numeric priority wins; `Deny` breaks ties).
+  - Every `Enforce` returns a structured `AuthDecision` containing `allowed`, `matchedRuleId`, `effect`, `reason`, `snapshotVersion`, and step-by-step `trace`.
+- **Atomic Hot-Reload & DIP Storage**:
+  - `PolicyStore` trait (`MemoryPolicyStore` included) and `Enforcer.ReloadFromStore` validate and compile the full candidate snapshot before atomically swapping it under `sync.RwLock`. Invalid CSV or expressions leave the live snapshot intact.
+
+## Quick Start
+
+```lin
+import expr
+import policy_auth
+
+let enforcer = try policy_auth.PolicyBuilder.New()
+	.WithCombineStrategy(.DenyOverride)
+	.AddRoleInDomain("alice", "editor", "acme")
+	.Allow("r1", "editor", "acme", "/docs/*", "read|write", "attrs.clearance >= 2")
+	.Deny("r2", "editor", "acme", "/docs/secret", "*", "")
+	.BuildEnforcer()
+
+var attrs: Map[String, expr.ExprValue] = [:]
+attrs.Set("clearance", .Int(3))
+let decision = try enforcer.Enforce(policy_auth.AuthRequest{
+	subject: "alice"
+	domain: "acme"
+	object: "/docs/design"
+	action: "write"
+	attrs: attrs
+})
+// decision.allowed == true
+```
+
+## Verification
+
+```bash
+lin fmt --check .
+lin check --deny-warnings --include-tests .
+lin check --target x86_64-linux --deny-warnings .
+lin check --target wasm32-wasi --deny-warnings .
+lin test --no-cache .
+lin bench .
+```
+
+## License
+
+Apache-2.0

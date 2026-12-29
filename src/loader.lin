@@ -1,0 +1,553 @@
+//! Casbin-style `.conf` model loader and strict CSV policy parser/serializer.
+
+import std.strings
+
+/// Parsed raw CSV policy dataset prior to snapshot compilation.
+pub struct ParsedCsv {
+	pub rules: List[PolicyRule]
+	pub roleBindings: List[RoleBinding]
+	pub resourceBindings: List[RoleBinding]
+	pub relations: List[RelationTuple]
+	pub implications: List[RelationImplication]
+	pub inheritRules: List[InheritRule]
+}
+
+fun StripComment(line: String) -> String {
+	var inQuotes = false
+	var i = 0
+	for i < line.Len() {
+		let b = line.ByteAt(i)
+		if b == b'"' {
+			inQuotes = !inQuotes
+		} else if b == b'#' && !inQuotes {
+			return line.Slice(0, i)
+		}
+		i += 1
+	}
+	line
+}
+
+fun ParseStrictI64(s: String) -> ?I64 {
+	let trimmed = s.Trim()
+	if trimmed.Len() == 0 {
+		return .None
+	}
+	var neg = false
+	var i = 0
+	if trimmed.ByteAt(0) == b'-' {
+		neg = true
+		i = 1
+	} else if trimmed.ByteAt(0) == b'+' {
+		i = 1
+	}
+	if i >= trimmed.Len() {
+		return .None
+	}
+	var acc: I64 = 0
+	for i < trimmed.Len() {
+		let b = trimmed.ByteAt(i)
+		if b < b'0' || b > b'9' {
+			return .None
+		}
+		let digit = (b - b'0') as I64
+		if acc > 922337203685477580 {
+			return .None
+		}
+		acc = acc * 10 + digit
+		i += 1
+	}
+	if neg {
+		return .Some(-acc)
+	}
+	.Some(acc)
+}
+
+fun ParseCsvFields(line: String, lineNum: I64) -> List[String] ! PolicyError {
+	let fields: List[String] = []
+	let n = line.Len()
+	var i = 0
+	for i <= n {
+		// Skip leading spaces around unquoted field
+		for i < n && (line.ByteAt(i) == b' ' || line.ByteAt(i) == b'\t') {
+			i += 1
+		}
+		if i == n {
+			if fields.Len() > 0 {
+				fields.Push("")
+			}
+			break
+		}
+		if line.ByteAt(i) == b'"' {
+			i += 1
+			let sb = StringBuilder.New()
+			var closed = false
+			for i < n {
+				let b = line.ByteAt(i)
+				if b == b'"' {
+					if i + 1 < n && line.ByteAt(i + 1) == b'"' {
+						sb.AppendByte(b'"')
+						i += 2
+					} else {
+						closed = true
+						i += 1
+						break
+					}
+				} else {
+					if b < 0x20u8 || b == 0x7Fu8 {
+						return .Err(PolicyError.AtLine(.InvalidCsv, lineNum, "control character inside quoted CSV field"))
+					}
+					sb.AppendByte(b)
+					i += 1
+				}
+			}
+			if !closed {
+				return .Err(PolicyError.AtLine(.InvalidCsv, lineNum, "unclosed quoted field in CSV"))
+			}
+			fields.Push(sb.Build())
+			for i < n && (line.ByteAt(i) == b' ' || line.ByteAt(i) == b'\t') {
+				i += 1
+			}
+			if i == n {
+				break
+			}
+			if line.ByteAt(i) != b',' {
+				return .Err(PolicyError.AtLine(.InvalidCsv, lineNum, "expected ',' after closing quote"))
+			}
+			i += 1
+		} else {
+			let start = i
+			for i < n && line.ByteAt(i) != b',' {
+				let b = line.ByteAt(i)
+				if b == b'"' {
+					return .Err(PolicyError.AtLine(.InvalidCsv, lineNum, "unexpected quote in unquoted CSV field"))
+				}
+				if b < 0x20u8 || b == 0x7Fu8 {
+					return .Err(PolicyError.AtLine(.InvalidCsv, lineNum, "control character in CSV field"))
+				}
+				i += 1
+			}
+			fields.Push(line.Slice(start, i).Trim())
+			if i == n {
+				break
+			}
+			i += 1
+		}
+	}
+	.Ok(fields)
+}
+
+fun SplitLines(text: String) -> List[String] {
+	let lines: List[String] = []
+	let n = text.Len()
+	var start = 0
+	var i = 0
+	for i < n {
+		if text.ByteAt(i) == b'\n' {
+			var end = i
+			if end > start && text.ByteAt(end - 1) == b'\r' {
+				end -= 1
+			}
+			lines.Push(text.Slice(start, end))
+			start = i + 1
+		}
+		i += 1
+	}
+	var end = n
+	if end > start && text.ByteAt(end - 1) == b'\r' {
+		end -= 1
+	}
+	lines.Push(text.Slice(start, end))
+	lines
+}
+
+fun ParseCommaTokens(s: String) -> List[String] {
+	let out: List[String] = []
+	let parts = s.Split(",")
+	for part in parts {
+		let tok = part.Trim()
+		if tok.Len() > 0 {
+			out.Push(tok)
+		}
+	}
+	out
+}
+
+/// Parses a Casbin-compatible `.conf` model file into a validated `ModelConfig`.
+pub fun ParseModelConf(conf: String) -> ModelConfig ! PolicyError {
+	if conf.Trim().Len() == 0 {
+		return .Err(PolicyError.New(.InvalidModel, "model configuration is empty"))
+	}
+	var cfg = ModelConfig{
+		requestDef: []
+		policyDef: []
+		roleDefs: [:]
+		policyEffectExpr: ""
+		matcherExpr: ""
+		combineStrategy: .DenyOverride
+		hasDomain: false
+	}
+	var section = ""
+	let lines = SplitLines(conf)
+	var lineIdx = 0
+	for lineIdx < lines.Len() {
+		let lineNum = lineIdx + 1
+		let cleaned = StripComment(lines[lineIdx]).Trim()
+		lineIdx += 1
+		if cleaned.Len() == 0 {
+			continue
+		}
+		if cleaned.StartsWith("[") {
+			if !cleaned.EndsWith("]") || cleaned.Len() < 3 {
+				return .Err(PolicyError.AtLine(.InvalidModel, lineNum, "malformed section header"))
+			}
+			section = cleaned.Slice(1, cleaned.Len() - 1).Trim().ToAsciiLower()
+			continue
+		}
+		if section.Len() == 0 {
+			return .Err(PolicyError.AtLine(.InvalidModel, lineNum, "key-value entry outside any [section]"))
+		}
+		var eqIdx = -1
+		var k = 0
+		for k < cleaned.Len() {
+			if cleaned.ByteAt(k) == b'=' {
+				eqIdx = k
+				break
+			}
+			k += 1
+		}
+		if eqIdx <= 0 {
+			return .Err(PolicyError.AtLine(.InvalidModel, lineNum, "expected 'key = value' line"))
+		}
+		let key = cleaned.Slice(0, eqIdx).Trim()
+		let val = cleaned.Slice(eqIdx + 1, cleaned.Len()).Trim()
+		if key.Len() == 0 || val.Len() == 0 {
+			return .Err(PolicyError.AtLine(.InvalidModel, lineNum, "empty key or value in model"))
+		}
+		if section == "request_definition" {
+			if key == "r" {
+				cfg.requestDef = ParseCommaTokens(val)
+			}
+		} else if section == "policy_definition" {
+			if key == "p" {
+				cfg.policyDef = ParseCommaTokens(val)
+			}
+		} else if section == "role_definition" {
+			cfg.roleDefs.Set(key, val)
+		} else if section == "policy_effect" {
+			if key == "e" {
+				cfg.policyEffectExpr = val
+			}
+		} else if section == "matchers" {
+			if key == "m" {
+				cfg.matcherExpr = val
+			}
+		} else if section == "rebac_definition" {
+			// Accepted optional extension section.
+		} else {
+			return .Err(PolicyError.AtLine(.InvalidModel, lineNum, "unknown model section [" + section + "]"))
+		}
+	}
+	if cfg.requestDef.Len() < 3 {
+		return .Err(PolicyError.New(.InvalidModel, "missing or incomplete [request_definition] r = ..."))
+	}
+	if cfg.policyDef.Len() < 3 {
+		return .Err(PolicyError.New(.InvalidModel, "missing or incomplete [policy_definition] p = ..."))
+	}
+	if cfg.policyEffectExpr.Len() == 0 {
+		return .Err(PolicyError.New(.InvalidModel, "missing [policy_effect] e = ..."))
+	}
+	for field in cfg.requestDef {
+		if field == "dom" || field == "domain" || field == "tenant" {
+			cfg.hasDomain = true
+		}
+	}
+	let effLow = cfg.policyEffectExpr.ToAsciiLower()
+	if effLow.Contains("priority") {
+		cfg.combineStrategy = .Priority
+	} else if effLow.Contains("!some(where (p.eft == deny))") || effLow.Contains("deny-override") ||
+			effLow.Contains("deny_override") {
+		cfg.combineStrategy = .DenyOverride
+	} else if effLow.Contains("some(where (p.eft == allow))") || effLow.Contains("allow-override") ||
+			effLow.Contains("allow_override") {
+		cfg.combineStrategy = .AllowOverride
+	} else {
+		return .Err(PolicyError.New(.InvalidModel, "unsupported [policy_effect] expression: " + cfg.policyEffectExpr))
+	}
+	.Ok(cfg)
+}
+
+fun ParseEffect(raw: String, lineNum: I64) -> Effect ! PolicyError {
+	let low = raw.Trim().ToAsciiLower()
+	if low == "allow" {
+		return .Ok(.Allow)
+	}
+	if low == "deny" {
+		return .Ok(.Deny)
+	}
+	.Err(PolicyError.AtLine(.InvalidCsv, lineNum, "invalid effect '" + raw + "' (expected 'allow' or 'deny')"))
+}
+
+/// Parses a Casbin-compatible CSV policy document containing `p`, `g`, `g2`, `r`, `ri`, and `rh` rows.
+///
+/// Supported row formats:
+/// - `p, sub, obj, act` (defaults: `dom="*"`, `eft="allow"`, `priority=100`)
+/// - `p, sub, dom, obj, act[, eft[, cond[, priority[, id]]]]`
+/// - `g, member, role[, dom]`
+/// - `g2, object, group[, dom]`
+/// - `r, subject, relation, object[, dom]`
+/// - `ri, relation, implies`
+/// - `rh, parentRelation, targetPerm[, requiredParentPerm]`
+pub fun ParsePoliciesCsv(csv: String) -> ParsedCsv ! PolicyError {
+	let out = ParsedCsv{
+		rules: []
+		roleBindings: []
+		resourceBindings: []
+		relations: []
+		implications: []
+		inheritRules: []
+	}
+	let lines = SplitLines(csv)
+	var lineIdx = 0
+	var ruleSeq = 0
+	for lineIdx < lines.Len() {
+		let lineNum = lineIdx + 1
+		let rawLine = lines[lineIdx]
+		lineIdx += 1
+		let trimmed = rawLine.Trim()
+		if trimmed.Len() == 0 || trimmed.StartsWith("#") {
+			continue
+		}
+		let fields = try ParseCsvFields(rawLine, lineNum)
+		if fields.Len() == 0 {
+			continue
+		}
+		let tag = fields[0].ToAsciiLower()
+		if tag == "p" {
+			ruleSeq += 1
+			if ruleSeq > MAX_POLICY_RULES {
+				return .Err(PolicyError.AtLine(.InvalidCsv, lineNum, "policy rule count exceeds MAX_POLICY_RULES"))
+			}
+			if fields.Len() == 4 {
+				if fields[1].Len() == 0 || fields[2].Len() == 0 || fields[3].Len() == 0 {
+					return .Err(PolicyError.AtLine(.InvalidCsv, lineNum, "empty subject/object/action in 4-column p rule"))
+				}
+				out.rules.Push(PolicyRule{
+					id: "csv-" + ruleSeq.ToString()
+					effect: .Allow
+					subject: fields[1]
+					domain: "*"
+					object: fields[2]
+					action: fields[3]
+					conditionExpr: ""
+					priority: 100
+					compiled: .None
+				})
+			} else if fields.Len() >= 5 && fields.Len() <= 9 {
+				if fields[1].Len() == 0 || fields[2].Len() == 0 || fields[3].Len() == 0 || fields[4].Len() == 0 {
+					return .Err(PolicyError.AtLine(.InvalidCsv, lineNum, "empty sub/dom/obj/act in p rule"))
+				}
+				let eft = if fields.Len() >= 6 && fields[5].Len() > 0 {
+					try ParseEffect(fields[5], lineNum)
+				} else {
+					Effect.Allow
+				}
+				let cond = if fields.Len() >= 7 { fields[6] } else { "" }
+				let prio = if fields.Len() >= 8 && fields[7].Len() > 0 {
+					match ParseStrictI64(fields[7]) {
+						.Some(v) => v
+						.None => return .Err(PolicyError.AtLine(.InvalidCsv, lineNum, "invalid integer priority '" + fields[7] + "'"))
+					}
+				} else {
+					100
+				}
+				let id = if fields.Len() >= 9 && fields[8].Len() > 0 {
+					fields[8]
+				} else {
+					"csv-" + ruleSeq.ToString()
+				}
+				out.rules.Push(PolicyRule{
+					id: id
+					effect: eft
+					subject: fields[1]
+					domain: fields[2]
+					object: fields[3]
+					action: fields[4]
+					conditionExpr: cond
+					priority: prio
+					compiled: .None
+				})
+			} else {
+				return .Err(PolicyError.AtLine(
+					.InvalidCsv,
+					lineNum,
+					"invalid column count for 'p' rule: " + fields.Len().ToString(),
+				))
+			}
+		} else if tag == "g" || tag == "g2" {
+			if fields.Len() != 3 && fields.Len() != 4 {
+				return .Err(PolicyError.AtLine(.InvalidCsv, lineNum, "invalid column count for '" + tag + "' binding"))
+			}
+			if fields[1].Len() == 0 || fields[2].Len() == 0 {
+				return .Err(PolicyError.AtLine(.InvalidCsv, lineNum, "empty member or role in '" + tag + "' binding"))
+			}
+			let dom = if fields.Len() == 4 && fields[3].Len() > 0 {
+				fields[3]
+			} else {
+				"*"
+			}
+			let binding = RoleBinding{ member: fields[1]; role: fields[2]; domain: dom }
+			if tag == "g" {
+				out.roleBindings.Push(binding)
+			} else {
+				out.resourceBindings.Push(binding)
+			}
+		} else if tag == "r" {
+			if fields.Len() != 4 && fields.Len() != 5 {
+				return .Err(PolicyError.AtLine(.InvalidCsv, lineNum, "invalid column count for 'r' relation tuple"))
+			}
+			if fields[1].Len() == 0 || fields[2].Len() == 0 || fields[3].Len() == 0 {
+				return .Err(PolicyError.AtLine(.InvalidCsv, lineNum, "empty subject/relation/object in 'r' tuple"))
+			}
+			let dom = if fields.Len() == 5 && fields[4].Len() > 0 {
+				fields[4]
+			} else {
+				"*"
+			}
+			out.relations.Push(RelationTuple{
+				subject: fields[1]
+				relation: fields[2]
+				object: fields[3]
+				domain: dom
+			})
+		} else if tag == "ri" {
+			if fields.Len() != 3 || fields[1].Len() == 0 || fields[2].Len() == 0 {
+				return .Err(PolicyError.AtLine(
+					.InvalidCsv,
+					lineNum,
+					"invalid 'ri' implication row (expected: ri, relation, implies)",
+				))
+			}
+			out.implications.Push(RelationImplication{ relation: fields[1]; implies: fields[2] })
+		} else if tag == "rh" {
+			if fields.Len() != 3 && fields.Len() != 4 {
+				return .Err(PolicyError.AtLine(.InvalidCsv, lineNum, "invalid 'rh' inheritance row"))
+			}
+			if fields[1].Len() == 0 || fields[2].Len() == 0 {
+				return .Err(PolicyError.AtLine(.InvalidCsv, lineNum, "empty fields in 'rh' inheritance row"))
+			}
+			let reqParent = if fields.Len() == 4 && fields[3].Len() > 0 {
+				fields[3]
+			} else {
+				fields[2]
+			}
+			out.inheritRules.Push(InheritRule{
+				parentRelation: fields[1]
+				targetPerm: fields[2]
+				requiredParentPerm: reqParent
+			})
+		} else {
+			return .Err(PolicyError.AtLine(.InvalidCsv, lineNum, "unknown CSV record type '" + fields[0] + "'"))
+		}
+	}
+	.Ok(out)
+}
+
+fun QuoteCsvField(s: String) -> String {
+	var needsQuote = false
+	var i = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b == b',' || b == b'"' || b == b'#' || b == b' ' {
+			needsQuote = true
+			break
+		}
+		i += 1
+	}
+	if !needsQuote {
+		return s
+	}
+	let sb = StringBuilder.New()
+	sb.AppendByte(b'"')
+	var k = 0
+	for k < s.Len() {
+		let b = s.ByteAt(k)
+		if b == b'"' {
+			sb.Append("\"\"")
+		} else {
+			sb.AppendByte(b)
+		}
+		k += 1
+	}
+	sb.AppendByte(b'"')
+	sb.Build()
+}
+
+/// Deterministically serializes a `PolicySnapshot` back into Casbin-compatible CSV format.
+pub fun SerializePoliciesCsv(snap: PolicySnapshot) -> String {
+	let sb = StringBuilder.New()
+	for r in snap.rules {
+		sb.Append("p, ")
+		sb.Append(QuoteCsvField(r.subject))
+		sb.Append(", ")
+		sb.Append(QuoteCsvField(r.domain))
+		sb.Append(", ")
+		sb.Append(QuoteCsvField(r.object))
+		sb.Append(", ")
+		sb.Append(QuoteCsvField(r.action))
+		sb.Append(", ")
+		sb.Append(r.effect.ToString())
+		sb.Append(", ")
+		sb.Append(QuoteCsvField(r.conditionExpr))
+		sb.Append(", ")
+		sb.AppendI64(r.priority)
+		sb.Append(", ")
+		sb.Append(QuoteCsvField(r.id))
+		sb.AppendByte(b'\n')
+	}
+	for b in snap.roleBindings {
+		sb.Append("g, ")
+		sb.Append(QuoteCsvField(b.member))
+		sb.Append(", ")
+		sb.Append(QuoteCsvField(b.role))
+		sb.Append(", ")
+		sb.Append(QuoteCsvField(b.domain))
+		sb.AppendByte(b'\n')
+	}
+	for b in snap.resourceBindings {
+		sb.Append("g2, ")
+		sb.Append(QuoteCsvField(b.member))
+		sb.Append(", ")
+		sb.Append(QuoteCsvField(b.role))
+		sb.Append(", ")
+		sb.Append(QuoteCsvField(b.domain))
+		sb.AppendByte(b'\n')
+	}
+	for t in snap.relations {
+		sb.Append("r, ")
+		sb.Append(QuoteCsvField(t.subject))
+		sb.Append(", ")
+		sb.Append(QuoteCsvField(t.relation))
+		sb.Append(", ")
+		sb.Append(QuoteCsvField(t.object))
+		sb.Append(", ")
+		sb.Append(QuoteCsvField(t.domain))
+		sb.AppendByte(b'\n')
+	}
+	for imp in snap.implications {
+		sb.Append("ri, ")
+		sb.Append(QuoteCsvField(imp.relation))
+		sb.Append(", ")
+		sb.Append(QuoteCsvField(imp.implies))
+		sb.AppendByte(b'\n')
+	}
+	for inh in snap.inheritRules {
+		sb.Append("rh, ")
+		sb.Append(QuoteCsvField(inh.parentRelation))
+		sb.Append(", ")
+		sb.Append(QuoteCsvField(inh.targetPerm))
+		sb.Append(", ")
+		sb.Append(QuoteCsvField(inh.requiredParentPerm))
+		sb.AppendByte(b'\n')
+	}
+	sb.Build()
+}

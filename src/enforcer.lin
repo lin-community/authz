@@ -1,0 +1,596 @@
+//! Atomic hot-reloadable policy `Enforcer` combining RBAC, Multi-Tenant Domains, ABAC (`expr`), ReBAC, and audit traces.
+
+import expr
+import std.strings
+import std.sync
+
+/// Rejects path traversal segments (`..` or `\`) in slash-delimited resource paths.
+fun HasPathTraversal(obj: String) -> Bool {
+	if obj.Contains("\\") || obj.Contains("//") {
+		return true
+	}
+	if obj == ".." || obj.StartsWith("../") || obj.EndsWith("/..") || obj.Contains("/../") {
+		return true
+	}
+	if obj.Contains("%2e") || obj.Contains("%2E") || obj.Contains("%2f") || obj.Contains("%2F") {
+		return true
+	}
+	false
+}
+
+/// Matches a request object against a policy object pattern (exact, `*`, prefix `/*`, or `:param` segment).
+fun ObjectPatternMatches(reqObj: String, pat: String) -> Bool {
+	if pat == "*" {
+		return true
+	}
+	if reqObj == pat {
+		return true
+	}
+	if pat.EndsWith("/*") {
+		let prefix = pat.Slice(0, pat.Len() - 1) // keeps trailing '/'
+		if reqObj.StartsWith(prefix) {
+			return true
+		}
+		// Also match exact base without trailing slash if prefix is `/docs/` and reqObj is `/docs`
+		let base = pat.Slice(0, pat.Len() - 2)
+		if base.Len() > 0 && reqObj == base {
+			return true
+		}
+		return false
+	}
+	if pat.Contains("/:") {
+		let rSegs = reqObj.Split("/")
+		let pSegs = pat.Split("/")
+		if rSegs.Len() != pSegs.Len() {
+			return false
+		}
+		var i = 0
+		for i < pSegs.Len() {
+			let ps = pSegs[i]
+			let rs = rSegs[i]
+			if ps.StartsWith(":") {
+				if rs.Len() == 0 {
+					return false
+				}
+			} else if ps != rs {
+				return false
+			}
+			i += 1
+		}
+		return true
+	}
+	false
+}
+
+/// Matches request action against policy action (`*`, exact, or `|`-delimited action set like `read|write`).
+fun ActionMatches(reqAct: String, patAct: String) -> Bool {
+	if patAct == "*" || reqAct == patAct {
+		return true
+	}
+	if patAct.Contains("|") {
+		let parts = patAct.Split("|")
+		for part in parts {
+			if part.Trim() == reqAct {
+				return true
+			}
+		}
+	}
+	false
+}
+
+/// Strict multi-tenant domain match: a rule with `domain == "*"` applies across tenants,
+/// whereas a request can NEVER use `"*"` to impersonate a tenant-scoped rule.
+fun RuleDomainMatches(reqDomain: String, ruleDomain: String) -> Bool {
+	if ruleDomain == "*" {
+		return true
+	}
+	if reqDomain.Len() == 0 || reqDomain == "*" {
+		return false
+	}
+	reqDomain == ruleDomain
+}
+
+fun BuildAbacEnv(req: AuthRequest, roles: Map[String, Bool]) -> expr.Env {
+	let env: expr.Env = [:]
+	env.Set("attrs", .Obj(req.attrs))
+	// Also expose individual attributes under their keys when they don't shadow reserved request fields.
+	let keys = req.attrs.Keys()
+	for k in keys {
+		if k != "sub" && k != "dom" && k != "obj" && k != "act" && k != "attrs" &&
+				k != "roles" && k != "r_sub" && k != "r_dom" && k != "r_obj" && k != "r_act" {
+			if let .Some(v) = req.attrs.Get(k) {
+				env.Set(k, v)
+			}
+		}
+	}
+	let roleList: List[expr.ExprValue] = []
+	for rk in roles.Keys() {
+		roleList.Push(.Str(rk))
+	}
+	env.Set("roles", .Arr(roleList))
+	env.Set("sub", .Str(req.subject))
+	env.Set("dom", .Str(req.domain))
+	env.Set("obj", .Str(req.object))
+	env.Set("act", .Str(req.action))
+	env.Set("r_sub", .Str(req.subject))
+	env.Set("r_dom", .Str(req.domain))
+	env.Set("r_obj", .Str(req.object))
+	env.Set("r_act", .Str(req.action))
+	env
+}
+
+/// Thread-safe, atomic hot-reloadable authorization enforcer.
+pub struct Enforcer {
+	snapshotLock: sync.RwLock[PolicySnapshot]
+}
+
+def Enforcer {
+	/// Creates an `Enforcer` backed by a compiled `PolicySnapshot`.
+	pub fun New(snapshot: PolicySnapshot) -> Enforcer {
+		Enforcer{ snapshotLock: sync.RwLock[PolicySnapshot].New(snapshot) }
+	}
+
+	/// Parses Casbin `.conf` + `.csv`, precompiles ABAC expressions, and returns an `Enforcer`.
+	pub fun FromConfAndCsv(modelConf: String, policiesCsv: String) -> Enforcer ! PolicyError {
+		let model = try ParseModelConf(modelConf)
+		let parsed = try ParsePoliciesCsv(policiesCsv)
+		let snap = try CompileSnapshot(
+			1,
+			model,
+			parsed.rules,
+			parsed.roleBindings,
+			parsed.resourceBindings,
+			parsed.relations,
+			parsed.implications,
+			parsed.inheritRules,
+			expr.ExprLimits.Default(),
+		)
+		.Ok(Enforcer.New(snap))
+	}
+
+	/// Loads initial model and policies from a `PolicyStore` DIP adapter.
+	pub fun FromStore(store: dyn PolicyStore) -> Enforcer ! PolicyError {
+		let modelConf = try store.LoadModel()
+		let csv = try store.LoadPoliciesCsv()
+		let model = try ParseModelConf(modelConf)
+		let parsed = try ParsePoliciesCsv(csv)
+		let snap = try CompileSnapshot(
+			store.Version(),
+			model,
+			parsed.rules,
+			parsed.roleBindings,
+			parsed.resourceBindings,
+			parsed.relations,
+			parsed.implications,
+			parsed.inheritRules,
+			expr.ExprLimits.Default(),
+		)
+		.Ok(Enforcer.New(snap))
+	}
+
+	/// Returns a copy of the currently active immutable `PolicySnapshot`.
+	pub fun Snapshot(self) -> PolicySnapshot {
+		var g = self.snapshotLock.Read()
+		defer {
+			g.Unlock()
+		}
+		let s = g.Get()
+		PolicySnapshot{
+			version: s.version
+			model: s.model
+			rules: s.rules
+			roleBindings: s.roleBindings
+			resourceBindings: s.resourceBindings
+			relations: s.relations
+			implications: s.implications
+			inheritRules: s.inheritRules
+			exprLimits: s.exprLimits
+		}
+	}
+
+	/// Returns the currently active snapshot version number.
+	pub fun SnapshotVersion(self) -> I64 {
+		var g = self.snapshotLock.Read()
+		defer {
+			g.Unlock()
+		}
+		g.Get().version
+	}
+
+	/// Atomically swaps in a pre-validated `PolicySnapshot`, advancing version if needed.
+	pub fun Reload(self, newSnap: PolicySnapshot) -> I64 {
+		var g = self.snapshotLock.Write()
+		defer {
+			g.Unlock()
+		}
+		let cur = g.Get()
+		let nextVer = if newSnap.version > cur.version {
+			newSnap.version
+		} else {
+			cur.version + 1
+		}
+		cur.version = nextVer
+		cur.model = newSnap.model
+		cur.rules = newSnap.rules
+		cur.roleBindings = newSnap.roleBindings
+		cur.resourceBindings = newSnap.resourceBindings
+		cur.relations = newSnap.relations
+		cur.implications = newSnap.implications
+		cur.inheritRules = newSnap.inheritRules
+		cur.exprLimits = newSnap.exprLimits
+		nextVer
+	}
+
+	/// Parses and compiles new CSV policies against the current model, swapping atomically only on success.
+	/// On any CSV or ABAC compilation error, the currently active snapshot remains untouched.
+	pub fun ReloadCsv(self, policiesCsv: String) -> I64 ! PolicyError {
+		let cur = self.Snapshot()
+		let parsed = try ParsePoliciesCsv(policiesCsv)
+		let candidate = try CompileSnapshot(
+			cur.version + 1,
+			cur.model,
+			parsed.rules,
+			parsed.roleBindings,
+			parsed.resourceBindings,
+			parsed.relations,
+			parsed.implications,
+			parsed.inheritRules,
+			cur.exprLimits,
+		)
+		.Ok(self.Reload(candidate))
+	}
+
+	/// Reloads both model and CSV policies from a `PolicyStore`, validating before atomic swap.
+	pub fun ReloadFromStore(self, store: dyn PolicyStore) -> I64 ! PolicyError {
+		let cur = self.Snapshot()
+		let modelConf = try store.LoadModel()
+		let csv = try store.LoadPoliciesCsv()
+		let model = try ParseModelConf(modelConf)
+		let parsed = try ParsePoliciesCsv(csv)
+		let storeVer = store.Version()
+		let nextVer = if storeVer > cur.version {
+			storeVer
+		} else {
+			cur.version + 1
+		}
+		let candidate = try CompileSnapshot(
+			nextVer,
+			model,
+			parsed.rules,
+			parsed.roleBindings,
+			parsed.resourceBindings,
+			parsed.relations,
+			parsed.implications,
+			parsed.inheritRules,
+			cur.exprLimits,
+		)
+		.Ok(self.Reload(candidate))
+	}
+
+	/// Directly queries the ReBAC relation graph against the active snapshot.
+	pub fun CheckRelation(
+		self,
+		subject: String,
+		relation: String,
+		object: String,
+		domain: String,
+	) -> Bool ! PolicyError {
+		let snap = self.Snapshot()
+		CheckRelation(snap, subject, relation, object, domain)
+	}
+
+	/// Convenience fail-closed boolean wrapper around `Enforce`.
+	pub fun IsAllowed(self, req: AuthRequest) -> Bool {
+		match self.Enforce(req) {
+			.Ok(dec) => dec.allowed
+			.Err(_) => false
+		}
+	}
+
+	/// Evaluates RBAC + Multi-Tenant Domain + ABAC + ReBAC policies with full decision audit trace.
+	pub fun Enforce(self, req: AuthRequest) -> AuthDecision ! PolicyError {
+		if req.subject.Len() == 0 || req.object.Len() == 0 || req.action.Len() == 0 {
+			return .Err(PolicyError.New(.InvalidRequest, "subject, object, and action must be non-empty"))
+		}
+		if HasControlChar(req.subject) || HasControlChar(req.domain) ||
+				HasControlChar(req.object) || HasControlChar(req.action) {
+			return .Err(PolicyError.New(.InvalidRequest, "control character in authorization request"))
+		}
+		let snap = self.Snapshot()
+		let trace: List[TraceStep] = []
+
+		// Fail-closed defense against path traversal smuggling in object names.
+		if HasPathTraversal(req.object) {
+			trace.Push(TraceStep{
+				layer: "request"
+				ruleId: ""
+				matched: false
+				effect: "deny"
+				detail: "rejected path traversal in object: " + req.object
+			})
+			return .Ok(AuthDecision{
+				allowed: false
+				matchedRuleId: ""
+				effect: .Deny
+				reason: "path traversal rejected"
+				snapshotVersion: snap.version
+				trace: trace
+			})
+		}
+
+		// Optional explicit ReBAC pre-check if caller requires a specific relation on the target object.
+		if req.requiredRelation.Len() > 0 {
+			match CheckRelation(snap, req.subject, req.requiredRelation, req.object, req.domain) {
+				.Ok(hasRel) => {
+					trace.Push(TraceStep{
+						layer: "rebac"
+						ruleId: "req:" + req.requiredRelation
+						matched: hasRel
+						effect: if hasRel { "allow" } else { "deny" }
+						detail: req.subject + " -[" + req.requiredRelation + "]-> " + req.object + " @" + req.domain
+					})
+					if !hasRel {
+						return .Ok(AuthDecision{
+							allowed: false
+							matchedRuleId: ""
+							effect: .Deny
+							reason: "required ReBAC relation '" + req.requiredRelation + "' not satisfied"
+							snapshotVersion: snap.version
+							trace: trace
+						})
+					}
+					// If no RBAC rules exist and caller asked purely for ReBAC check, allow cleanly.
+					if snap.rules.Len() == 0 {
+						return .Ok(AuthDecision{
+							allowed: true
+							matchedRuleId: "rebac:" + req.requiredRelation
+							effect: .Allow
+							reason: "ReBAC relation '" + req.requiredRelation + "' satisfied"
+							snapshotVersion: snap.version
+							trace: trace
+						})
+					}
+				}
+				.Err(e) => {
+					trace.Push(TraceStep{
+						layer: "rebac"
+						ruleId: "req:" + req.requiredRelation
+						matched: false
+						effect: "deny"
+						detail: "fail-closed on ReBAC error: " + e.ToString()
+					})
+					return .Err(e)
+				}
+			}
+		}
+
+		// Expand RBAC subject roles and resource groups in `req.domain` (tenant-isolated).
+		let subjectRoles = try CollectRolesInDomain(snap.roleBindings, req.subject, req.domain)
+		let objectGroups = try CollectRolesInDomain(snap.resourceBindings, req.object, req.domain)
+		trace.Push(TraceStep{
+			layer: "rbac"
+			ruleId: ""
+			matched: true
+			effect: ""
+			detail: "resolved " + subjectRoles.Len().ToString() + " subject identities and " +
+				objectGroups.Len().ToString() + " object groups in domain '" + req.domain + "'"
+		})
+
+		var abacEnvBuilt = false
+		var abacEnv: expr.Env = [:]
+
+		var hasAllow = false
+		var firstAllowId = ""
+		var hasDeny = false
+		var firstDenyId = ""
+
+		// For Priority combiner: track lowest priority (most urgent) matched rule.
+		var hasBest = false
+		var bestPriority: I64 = 0
+		var bestEffect = Effect.Deny
+		var bestRuleId = ""
+
+		for rule in snap.rules {
+			// 1. Domain match (strict multi-tenant boundary)
+			if !RuleDomainMatches(req.domain, rule.domain) {
+				continue
+			}
+
+			// 2. Subject match (wildcard, exact, or transitive RBAC role in req.domain)
+			var subMatched = false
+			if rule.subject == "*" {
+				subMatched = true
+			} else if let .Some(_) = subjectRoles.Get(rule.subject) {
+				subMatched = true
+			}
+			if !subMatched {
+				continue
+			}
+
+			// 3. Action match
+			if !ActionMatches(req.action, rule.action) {
+				continue
+			}
+
+			// 4. Object match (exact, wildcard/keyMatch2, resource group g2, or `rebac:<relation>`)
+			var objMatched = false
+			if rule.object.StartsWith("rebac:") {
+				let relName = rule.object.Slice(6, rule.object.Len())
+				match CheckRelation(snap, req.subject, relName, req.object, req.domain) {
+					.Ok(ok) => {
+						objMatched = ok
+						trace.Push(TraceStep{
+							layer: "rebac"
+							ruleId: rule.id
+							matched: ok
+							effect: rule.effect.ToString()
+							detail: "rule rebac:" + relName + " on " + req.object
+						})
+					}
+					.Err(e) => {
+						trace.Push(TraceStep{
+							layer: "rebac"
+							ruleId: rule.id
+							matched: false
+							effect: "deny"
+							detail: "fail-closed on ReBAC error: " + e.ToString()
+						})
+						return .Err(e)
+					}
+				}
+			} else if ObjectPatternMatches(req.object, rule.object) {
+				objMatched = true
+			} else if let .Some(_) = objectGroups.Get(rule.object) {
+				objMatched = true
+			}
+			if !objMatched {
+				continue
+			}
+
+			// 5. ABAC condition evaluation via precompiled `expr.Program` (fail-closed on error or non-bool)
+			if let .Some(prog) = rule.compiled {
+				if !abacEnvBuilt {
+					abacEnv = BuildAbacEnv(req, subjectRoles)
+					abacEnvBuilt = true
+				}
+				match prog.Eval(abacEnv) {
+					.Ok(val) => {
+						match val {
+							.Bool(condOk) => {
+								trace.Push(TraceStep{
+									layer: "abac"
+									ruleId: rule.id
+									matched: condOk
+									effect: rule.effect.ToString()
+									detail: "expr '" + rule.conditionExpr + "' => " + (if condOk { "true" } else { "false" })
+								})
+								if !condOk {
+									continue
+								}
+							}
+							_ => {
+								trace.Push(TraceStep{
+									layer: "abac"
+									ruleId: rule.id
+									matched: false
+									effect: "deny"
+									detail: "fail-closed: ABAC expression returned non-Bool"
+								})
+								continue
+							}
+						}
+					}
+					.Err(e) => {
+						trace.Push(TraceStep{
+							layer: "abac"
+							ruleId: rule.id
+							matched: false
+							effect: "deny"
+							detail: "fail-closed: ABAC runtime error: " + e.ToString()
+						})
+						continue
+					}
+				}
+			} else {
+				trace.Push(TraceStep{
+					layer: "rbac"
+					ruleId: rule.id
+					matched: true
+					effect: rule.effect.ToString()
+					detail: "matched rule " + rule.id + " (priority=" + rule.priority.ToString() + ")"
+				})
+			}
+
+			// Record matched rule for combiner
+			match rule.effect {
+				.Allow => {
+					if !hasAllow {
+						hasAllow = true
+						firstAllowId = rule.id
+					}
+				}
+				.Deny => {
+					if !hasDeny {
+						hasDeny = true
+						firstDenyId = rule.id
+					}
+				}
+			}
+
+			if !hasBest || rule.priority < bestPriority {
+				hasBest = true
+				bestPriority = rule.priority
+				bestEffect = rule.effect
+				bestRuleId = rule.id
+			} else if rule.priority == bestPriority {
+				// Equal priority tie-breaker: Deny beats Allow (fail-closed).
+				if rule.effect == .Deny && bestEffect != .Deny {
+					bestEffect = .Deny
+					bestRuleId = rule.id
+				}
+			}
+		}
+
+		// Apply configured policy combiner.
+		var allowed = false
+		var finalEffect = Effect.Deny
+		var matchedId = ""
+		var reason = "no matching policy rule (default deny)"
+
+		match snap.model.combineStrategy {
+			.DenyOverride => {
+				if hasDeny {
+					allowed = false
+					finalEffect = .Deny
+					matchedId = firstDenyId
+					reason = "denied by rule '" + firstDenyId + "' (deny-override)"
+				} else if hasAllow {
+					allowed = true
+					finalEffect = .Allow
+					matchedId = firstAllowId
+					reason = "allowed by rule '" + firstAllowId + "' (deny-override)"
+				}
+			}
+			.AllowOverride => {
+				if hasAllow {
+					allowed = true
+					finalEffect = .Allow
+					matchedId = firstAllowId
+					reason = "allowed by rule '" + firstAllowId + "' (allow-override)"
+				} else if hasDeny {
+					allowed = false
+					finalEffect = .Deny
+					matchedId = firstDenyId
+					reason = "denied by rule '" + firstDenyId + "' (allow-override)"
+				}
+			}
+			.Priority => {
+				if hasBest {
+					matchedId = bestRuleId
+					finalEffect = bestEffect
+					allowed = bestEffect == .Allow
+					reason = (if allowed { "allowed" } else { "denied" }) +
+						" by highest-priority rule '" + bestRuleId + "' (priority=" +
+						bestPriority.ToString() + ")"
+				}
+			}
+		}
+
+		trace.Push(TraceStep{
+			layer: "combiner"
+			ruleId: matchedId
+			matched: allowed
+			effect: finalEffect.ToString()
+			detail: snap.model.combineStrategy.ToString() + ": " + reason
+		})
+
+		.Ok(AuthDecision{
+			allowed: allowed
+			matchedRuleId: matchedId
+			effect: finalEffect
+			reason: reason
+			snapshotVersion: snap.version
+			trace: trace
+		})
+	}
+}

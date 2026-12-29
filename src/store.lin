@@ -1,0 +1,397 @@
+//! Immutable policy snapshots, `PolicyStore` DIP trait, `MemoryPolicyStore`, and fluent `PolicyBuilder`.
+
+import expr
+import std.sync
+
+/// Immutable compiled policy snapshot swapped atomically on hot-reload.
+pub struct PolicySnapshot {
+	pub version: I64 = 1
+	pub model: ModelConfig
+	pub rules: List[PolicyRule]
+	pub roleBindings: List[RoleBinding]
+	pub resourceBindings: List[RoleBinding]
+	pub relations: List[RelationTuple]
+	pub implications: List[RelationImplication]
+	pub inheritRules: List[InheritRule]
+	pub exprLimits: expr.ExprLimits
+}
+
+/// Validates and precompiles all ABAC `expr` conditions in a candidate snapshot.
+pub fun CompileSnapshot(
+	version: I64,
+	model: ModelConfig,
+	rules: List[PolicyRule],
+	roleBindings: List[RoleBinding],
+	resourceBindings: List[RoleBinding],
+	relations: List[RelationTuple],
+	implications: List[RelationImplication],
+	inheritRules: List[InheritRule],
+	exprLimits: expr.ExprLimits,
+) -> PolicySnapshot ! PolicyError {
+	if rules.Len() > MAX_POLICY_RULES {
+		return .Err(PolicyError.New(.SnapshotError, "policy rule count exceeds MAX_POLICY_RULES"))
+	}
+	let compiledRules: List[PolicyRule] = []
+	var idx = 0
+	for r in rules {
+		idx += 1
+		if HasControlChar(r.subject) || HasControlChar(r.domain) || HasControlChar(r.object) ||
+				HasControlChar(r.action) {
+			return .Err(PolicyError.New(.SnapshotError, "control character in policy rule " + r.id))
+		}
+		var prog: ?expr.Program = .None
+		if r.conditionExpr.Len() > 0 {
+			match expr.CompileWithLimits(r.conditionExpr, exprLimits) {
+				.Ok(p) => {
+					prog = .Some(p)
+				}
+				.Err(e) => {
+					return .Err(PolicyError.New(.InvalidExpression, "rule '" + r.id + "' invalid ABAC expression: " + e.ToString()))
+				}
+			}
+		}
+		let rid = if r.id.Len() > 0 {
+			r.id
+		} else {
+			"rule-" + idx.ToString()
+		}
+		compiledRules.Push(PolicyRule{
+			id: rid
+			effect: r.effect
+			subject: r.subject
+			domain: r.domain
+			object: r.object
+			action: r.action
+			conditionExpr: r.conditionExpr
+			priority: r.priority
+			compiled: prog
+		})
+	}
+	.Ok(PolicySnapshot{
+		version: version
+		model: model
+		rules: compiledRules
+		roleBindings: roleBindings
+		resourceBindings: resourceBindings
+		relations: relations
+		implications: implications
+		inheritRules: inheritRules
+		exprLimits: exprLimits
+	})
+}
+
+/// Dependency-inversion trait for loading and persisting Casbin `.conf`/`.csv` policies.
+///
+/// Uses `self` receivers so `dyn PolicyStore` dispatch works cleanly without borrow aliasing.
+pub trait PolicyStore {
+	pub fun LoadModel(self) -> String ! PolicyError
+	pub fun LoadPoliciesCsv(self) -> String ! PolicyError
+	pub fun SavePoliciesCsv(self, csv: String) -> Unit ! PolicyError
+	pub fun Version(self) -> I64
+}
+
+struct MemoryStoreInner {
+	modelConf: String
+	policiesCsv: String
+	version: I64
+}
+
+/// Thread-safe in-memory `PolicyStore` suitable for tests, embedded configs, and hot-reload pipelines.
+pub struct MemoryPolicyStore {
+	lock: sync.RwLock[MemoryStoreInner]
+}
+
+def MemoryPolicyStore {
+	pub fun New(modelConf: String, policiesCsv: String) -> MemoryPolicyStore {
+		MemoryPolicyStore{
+			lock: sync.RwLock[MemoryStoreInner].New(MemoryStoreInner{ modelConf: modelConf; policiesCsv: policiesCsv; version: 1 })
+		}
+	}
+
+	/// Atomically updates both model and CSV in-memory and increments the version.
+	pub fun Update(self, modelConf: String, policiesCsv: String) -> I64 {
+		var g = self.lock.Write()
+		defer {
+			g.Unlock()
+		}
+		let state = g.Get()
+		let nextVer = state.version + 1
+		state.modelConf = modelConf
+		state.policiesCsv = policiesCsv
+		state.version = nextVer
+		nextVer
+	}
+}
+
+def MemoryPolicyStore: PolicyStore {
+	pub fun LoadModel(self) -> String ! PolicyError {
+		var g = self.lock.Read()
+		defer {
+			g.Unlock()
+		}
+		let conf = g.Get().modelConf
+		if conf.Len() == 0 {
+			return .Err(PolicyError.New(.NotFound, "no model stored"))
+		}
+		.Ok(conf)
+	}
+
+	pub fun LoadPoliciesCsv(self) -> String ! PolicyError {
+		var g = self.lock.Read()
+		defer {
+			g.Unlock()
+		}
+		.Ok(g.Get().policiesCsv)
+	}
+
+	pub fun SavePoliciesCsv(self, csv: String) -> Unit ! PolicyError {
+		// Validate CSV syntax before mutating stored state.
+		_ = try ParsePoliciesCsv(csv)
+		var g = self.lock.Write()
+		defer {
+			g.Unlock()
+		}
+		let state = g.Get()
+		state.policiesCsv = csv
+		state.version = state.version + 1
+		.Ok(.())
+	}
+
+	pub fun Version(self) -> I64 {
+		var g = self.lock.Read()
+		defer {
+			g.Unlock()
+		}
+		g.Get().version
+	}
+}
+
+/// Fluent builder for constructing RBAC + Multi-Tenant + ABAC + ReBAC snapshots and enforcers.
+pub struct PolicyBuilder {
+	model: ModelConfig
+	rules: List[PolicyRule]
+	roleBindings: List[RoleBinding]
+	resourceBindings: List[RoleBinding]
+	relations: List[RelationTuple]
+	implications: List[RelationImplication]
+	inheritRules: List[InheritRule]
+	exprLimits: expr.ExprLimits
+}
+
+def PolicyBuilder {
+	pub fun New() -> PolicyBuilder {
+		PolicyBuilder{
+			model: ModelConfig.Default()
+			rules: []
+			roleBindings: []
+			resourceBindings: []
+			relations: []
+			implications: []
+			inheritRules: []
+			exprLimits: expr.ExprLimits.Default()
+		}
+	}
+
+	pub fun WithModel(self, model: ModelConfig) -> PolicyBuilder {
+		PolicyBuilder{
+			model: model
+			rules: self.rules
+			roleBindings: self.roleBindings
+			resourceBindings: self.resourceBindings
+			relations: self.relations
+			implications: self.implications
+			inheritRules: self.inheritRules
+			exprLimits: self.exprLimits
+		}
+	}
+
+	pub fun WithCombineStrategy(self, strategy: CombineStrategy) -> PolicyBuilder {
+		var m = self.model
+		m.combineStrategy = strategy
+		PolicyBuilder{
+			model: m
+			rules: self.rules
+			roleBindings: self.roleBindings
+			resourceBindings: self.resourceBindings
+			relations: self.relations
+			implications: self.implications
+			inheritRules: self.inheritRules
+			exprLimits: self.exprLimits
+		}
+	}
+
+	pub fun WithExprLimits(self, limits: expr.ExprLimits) -> PolicyBuilder {
+		PolicyBuilder{
+			model: self.model
+			rules: self.rules
+			roleBindings: self.roleBindings
+			resourceBindings: self.resourceBindings
+			relations: self.relations
+			implications: self.implications
+			inheritRules: self.inheritRules
+			exprLimits: limits
+		}
+	}
+
+	pub fun AddPolicy(self, rule: PolicyRule) -> PolicyBuilder {
+		self.rules.Push(rule)
+		self
+	}
+
+	pub fun Allow(
+		self,
+		id: String,
+		subject: String,
+		domain: String,
+		object: String,
+		action: String,
+		conditionExpr: String,
+	) -> PolicyBuilder {
+		self.rules.Push(PolicyRule{
+			id: id
+			effect: .Allow
+			subject: subject
+			domain: domain
+			object: object
+			action: action
+			conditionExpr: conditionExpr
+			priority: 100
+			compiled: .None
+		})
+		self
+	}
+
+	pub fun AllowWithPriority(
+		self,
+		id: String,
+		subject: String,
+		domain: String,
+		object: String,
+		action: String,
+		conditionExpr: String,
+		priority: I64,
+	) -> PolicyBuilder {
+		self.rules.Push(PolicyRule{
+			id: id
+			effect: .Allow
+			subject: subject
+			domain: domain
+			object: object
+			action: action
+			conditionExpr: conditionExpr
+			priority: priority
+			compiled: .None
+		})
+		self
+	}
+
+	pub fun Deny(
+		self,
+		id: String,
+		subject: String,
+		domain: String,
+		object: String,
+		action: String,
+		conditionExpr: String,
+	) -> PolicyBuilder {
+		self.rules.Push(PolicyRule{
+			id: id
+			effect: .Deny
+			subject: subject
+			domain: domain
+			object: object
+			action: action
+			conditionExpr: conditionExpr
+			priority: 100
+			compiled: .None
+		})
+		self
+	}
+
+	pub fun DenyWithPriority(
+		self,
+		id: String,
+		subject: String,
+		domain: String,
+		object: String,
+		action: String,
+		conditionExpr: String,
+		priority: I64,
+	) -> PolicyBuilder {
+		self.rules.Push(PolicyRule{
+			id: id
+			effect: .Deny
+			subject: subject
+			domain: domain
+			object: object
+			action: action
+			conditionExpr: conditionExpr
+			priority: priority
+			compiled: .None
+		})
+		self
+	}
+
+	pub fun AddRole(self, member: String, role: String) -> PolicyBuilder {
+		self.roleBindings.Push(RoleBinding{ member: member; role: role; domain: "*" })
+		self
+	}
+
+	pub fun AddRoleInDomain(self, member: String, role: String, domain: String) -> PolicyBuilder {
+		self.roleBindings.Push(RoleBinding{ member: member; role: role; domain: domain })
+		self
+	}
+
+	pub fun AddResourceRole(self, object: String, group: String, domain: String) -> PolicyBuilder {
+		self.resourceBindings.Push(RoleBinding{ member: object; role: group; domain: domain })
+		self
+	}
+
+	pub fun AddRelation(self, subject: String, relation: String, object: String, domain: String) -> PolicyBuilder {
+		self.relations.Push(RelationTuple{
+			subject: subject
+			relation: relation
+			object: object
+			domain: domain
+		})
+		self
+	}
+
+	pub fun AddImplication(self, relation: String, implies: String) -> PolicyBuilder {
+		self.implications.Push(RelationImplication{ relation: relation; implies: implies })
+		self
+	}
+
+	pub fun AddParentInheritance(
+		self,
+		parentRelation: String,
+		targetPerm: String,
+		requiredParentPerm: String,
+	) -> PolicyBuilder {
+		self.inheritRules.Push(InheritRule{
+			parentRelation: parentRelation
+			targetPerm: targetPerm
+			requiredParentPerm: requiredParentPerm
+		})
+		self
+	}
+
+	pub fun BuildSnapshot(self) -> PolicySnapshot ! PolicyError {
+		CompileSnapshot(
+			1,
+			self.model,
+			self.rules,
+			self.roleBindings,
+			self.resourceBindings,
+			self.relations,
+			self.implications,
+			self.inheritRules,
+			self.exprLimits,
+		)
+	}
+
+	pub fun BuildEnforcer(self) -> Enforcer ! PolicyError {
+		let snap = try self.BuildSnapshot()
+		.Ok(Enforcer.New(snap))
+	}
+}

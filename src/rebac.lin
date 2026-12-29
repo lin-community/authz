@@ -1,0 +1,206 @@
+//! RBAC role hierarchy and ReBAC relation graph traversal with strict cycle and depth guards.
+
+import std.strings
+
+struct RebacEvalState {
+	visits: I64 = 0
+	cycleHit: Bool = false
+	depthHit: Bool = false
+	cycleDetail: String = ""
+}
+
+/// Checks whether `tupleDomain` applies to `reqDomain` without cross-tenant leakage.
+fun DomainAppliesToBinding(bindingDomain: String, reqDomain: String) -> Bool {
+	if bindingDomain == "*" || bindingDomain == "" {
+		return true
+	}
+	bindingDomain == reqDomain
+}
+
+/// Resolves all transitive roles for `member` inside `domain`, guarding against cycles and `MAX_ROLE_DEPTH`.
+pub fun CollectRolesInDomain(
+	bindings: List[RoleBinding],
+	member: String,
+	domain: String,
+) -> Map[String, Bool] ! PolicyError {
+	let roles: Map[String, Bool] = [:]
+	roles.Set(member, true)
+	var frontier: List[String] = [member]
+	var depth: I64 = 0
+	for frontier.Len() > 0 {
+		if depth >= MAX_ROLE_DEPTH {
+			// Check if any further edge exists from frontier; if so, fail-closed on excessive depth.
+			for cur in frontier {
+				for b in bindings {
+					if b.member == cur && DomainAppliesToBinding(b.domain, domain) {
+						if let .None = roles.Get(b.role) {
+							return .Err(PolicyError.New(
+								.MaxDepthExceeded,
+								"RBAC role hierarchy exceeds MAX_ROLE_DEPTH (" + MAX_ROLE_DEPTH.ToString() + ")",
+							))
+						}
+					}
+				}
+			}
+			break
+		}
+		let next: List[String] = []
+		for cur in frontier {
+			for b in bindings {
+				if b.member == cur && DomainAppliesToBinding(b.domain, domain) {
+					if let .None = roles.Get(b.role) {
+						roles.Set(b.role, true)
+						next.Push(b.role)
+					}
+				}
+			}
+		}
+		frontier = next
+		depth += 1
+	}
+	.Ok(roles)
+}
+
+fun ParseUsersetSubject(s: String) -> ?struct(String, String) {
+	var hashIdx = -1
+	var i = 0
+	for i < s.Len() {
+		if s.ByteAt(i) == b'#' {
+			hashIdx = i
+			break
+		}
+		i += 1
+	}
+	if hashIdx <= 0 || hashIdx + 1 >= s.Len() {
+		return .None
+	}
+	.Some(.(s.Slice(0, hashIdx), s.Slice(hashIdx + 1, s.Len())))
+}
+
+fun CheckRebacRecursive(
+	snap: PolicySnapshot,
+	subject: String,
+	relation: String,
+	object: String,
+	domain: String,
+	depth: I64,
+	var activeStack: Map[String, Bool],
+	var state: RebacEvalState,
+) -> Bool {
+	if depth > MAX_REBAC_DEPTH {
+		state.depthHit = true
+		return false
+	}
+	state.visits += 1
+	if state.visits > MAX_REBAC_VISITS {
+		state.depthHit = true
+		return false
+	}
+	let key = object + "#" + relation + "@" + domain
+	if let .Some(inStack) = activeStack.Get(key) {
+		if inStack {
+			state.cycleHit = true
+			state.cycleDetail = "cycle detected at " + key
+			return false
+		}
+	}
+	activeStack.Set(key, true)
+
+	// 1. Direct tuple match & userset indirection (e.g. `group:eng#member` -> relation -> object).
+	for t in snap.relations {
+		if t.object == object && t.relation == relation && DomainAppliesToBinding(t.domain, domain) {
+			if t.subject == subject || t.subject == "*" {
+				activeStack.Set(key, false)
+				return true
+			}
+			if let .Some(us) = ParseUsersetSubject(t.subject) {
+				if CheckRebacRecursive(snap, subject, us.1, us.0, domain, depth + 1, var activeStack, var state) {
+					activeStack.Set(key, false)
+					return true
+				}
+			}
+		}
+	}
+
+	// 2. Relation implications (e.g. `owner` implies `editor`, `editor` implies `viewer`).
+	for imp in snap.implications {
+		if imp.implies == relation {
+			if CheckRebacRecursive(
+					snap,
+					subject,
+					imp.relation,
+					object,
+					domain,
+					depth + 1,
+					var activeStack,
+					var state,
+				) {
+				activeStack.Set(key, false)
+				return true
+			}
+		}
+	}
+
+	// 3. Parent object inheritance (`tuple-to-userset`):
+	//    If `(parentObj, parentRelation, object)` OR `(object, parentRelation, parentObj)`:
+	//    Canonical Zanzibar convention: tuple `(parentObj, parentRel, childObj)` or `(childObj, parentRel, parentObj)`.
+	//    Here we follow `r, <childObj>, parent, <parentObj>` (subject = child, relation = parent, object = parent).
+	for inh in snap.inheritRules {
+		if inh.targetPerm == relation {
+			for t in snap.relations {
+				if t.subject == object && t.relation == inh.parentRelation &&
+						DomainAppliesToBinding(t.domain, domain) {
+					if CheckRebacRecursive(
+							snap,
+							subject,
+							inh.requiredParentPerm,
+							t.object,
+							domain,
+							depth + 1,
+							var activeStack,
+							var state,
+						) {
+						activeStack.Set(key, false)
+						return true
+					}
+				}
+			}
+		}
+	}
+
+	activeStack.Set(key, false)
+	false
+}
+
+/// Evaluates whether `subject` has `relation` on `object` inside `domain`.
+///
+/// Enforces `MAX_REBAC_DEPTH` (`16`), `MAX_REBAC_VISITS` (`512`), and active-path cycle detection.
+/// Returns `.Err(.CycleDetected)` or `.Err(.MaxDepthExceeded)` if a cycle or depth limit is hit
+/// without finding a valid acyclic proof.
+pub fun CheckRelation(
+	snap: PolicySnapshot,
+	subject: String,
+	relation: String,
+	object: String,
+	domain: String,
+) -> Bool ! PolicyError {
+	if subject.Len() == 0 || relation.Len() == 0 || object.Len() == 0 {
+		return .Err(PolicyError.New(.InvalidRequest, "ReBAC subject, relation, and object must be non-empty"))
+	}
+	var activeStack: Map[String, Bool] = [:]
+	var state = RebacEvalState{}
+	let ok = CheckRebacRecursive(snap, subject, relation, object, domain, 0, var activeStack, var state)
+	if ok {
+		return .Ok(true)
+	}
+	if state.cycleHit {
+		return .Err(PolicyError.New(.CycleDetected, state.cycleDetail))
+	}
+	if state.depthHit {
+		return .Err(PolicyError.New(
+			.MaxDepthExceeded,
+			"ReBAC traversal exceeded MAX_REBAC_DEPTH (" + MAX_REBAC_DEPTH.ToString() + ")",
+		))
+	}
+	.Ok(false)
+}

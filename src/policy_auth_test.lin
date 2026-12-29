@@ -1,0 +1,599 @@
+//! Unit and adversarial security tests for `policy-auth`.
+
+@file:When(BuildTarget.IS_TEST)
+
+import expr
+import std.testing
+
+const SAMPLE_MODEL_CONF: String = """
+	[request_definition]
+	r = sub, dom, obj, act
+
+	[policy_definition]
+	p = sub, dom, obj, act, eft, cond, priority
+
+	[role_definition]
+	g = _, _, _
+	g2 = _, _, _
+
+	[policy_effect]
+	e = some(where (p.eft == allow)) && !some(where (p.eft == deny))
+
+	[matchers]
+	m = g(r.sub, p.sub, r.dom) && r.dom == p.dom && keyMatch2(r.obj, p.obj) && r.act == p.act
+
+	"""
+
+@Test
+fun TestRbacAndMultiTenantDomainIsolation(t: ^testing.Test) {
+	let enf = match PolicyBuilder.New()
+		.AddRoleInDomain("alice", "team_lead", "tenant_a")
+		.AddRoleInDomain("team_lead", "admin", "tenant_a")
+		.AddRoleInDomain("bob", "viewer", "tenant_b")
+		.AddResourceRole("/api/v1/reports/q4", "finance_docs", "tenant_a")
+		.Allow("a1", "admin", "tenant_a", "/api/v1/*", "read|write", "")
+		.Allow("a2", "admin", "tenant_a", "finance_docs", "export", "")
+		.Allow("b1", "viewer", "tenant_b", "/api/v1/reports/*", "read", "")
+		.BuildEnforcer() {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail("build enforcer failed: " + e.ToString())
+			return
+		}
+	}
+
+	// Transitive RBAC: alice -> team_lead -> admin in tenant_a
+	let d1 = match enf.Enforce(AuthRequest{
+		subject: "alice"
+		domain: "tenant_a"
+		object: "/api/v1/orders"
+		action: "write"
+	}) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(d1.allowed, "alice should be allowed write via transitive admin role")
+	t.Equal(d1.matchedRuleId, "a1", "matched rule id")
+	t.Assert(d1.trace.Len() >= 2, "trace should record steps")
+
+	// Resource group (g2): alice exports finance_docs in tenant_a
+	t.Assert(
+		enf.IsAllowed(AuthRequest{
+			subject: "alice"
+			domain: "tenant_a"
+			object: "/api/v1/reports/q4"
+			action: "export"
+		}),
+		"g2 resource group export should be allowed",
+	)
+
+	// Cross-tenant escalation attempt: alice (admin in tenant_a) MUST be denied in tenant_b
+	let dCross = match enf.Enforce(AuthRequest{
+		subject: "alice"
+		domain: "tenant_b"
+		object: "/api/v1/reports/q4"
+		action: "read"
+	}) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(!dCross.allowed, "cross-tenant escalation must be denied")
+
+	// Wildcard domain spoofing in request MUST NOT match tenant-scoped rule
+	t.Assert(
+		!enf.IsAllowed(AuthRequest{
+			subject: "alice"
+			domain: "*"
+			object: "/api/v1/orders"
+			action: "write"
+		}),
+		"wildcard domain in request must not match tenant rule",
+	)
+	t.Assert(
+		!enf.IsAllowed(AuthRequest{
+			subject: "alice"
+			domain: ""
+			object: "/api/v1/orders"
+			action: "write"
+		}),
+		"empty domain in request must not match tenant rule",
+	)
+
+	// Path traversal smuggling attempt MUST be rejected fail-closed
+	t.Assert(
+		!enf.IsAllowed(AuthRequest{
+			subject: "alice"
+			domain: "tenant_a"
+			object: "/api/v1/../admin/keys"
+			action: "read"
+		}),
+		"dotdot traversal must be rejected",
+	)
+	t.Assert(
+		!enf.IsAllowed(AuthRequest{
+			subject: "alice"
+			domain: "tenant_a"
+			object: "/api/v1/%2e%2e/secret"
+			action: "read"
+		}),
+		"percent-encoded traversal must be rejected",
+	)
+}
+
+@Test
+fun TestAbacExprAndCombiners(t: ^testing.Test) {
+	// 1. DenyOverride with ABAC expr
+	let enfDeny = match PolicyBuilder.New()
+		.WithCombineStrategy(.DenyOverride)
+		.Allow(
+			"allow-dept",
+			"alice",
+			"corp",
+			"/payroll/:id",
+			"read",
+			#"attrs.dept == "finance" && attrs.clearance >= 3"#,
+		)
+		.Deny("deny-frozen", "alice", "corp", "/payroll/*", "*", "attrs.frozen == true")
+		.BuildEnforcer() {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	let attrsOk: Map[String, expr.ExprValue] = [:]
+	attrsOk.Set("dept", .Str("finance"))
+	attrsOk.Set("clearance", .Int(4))
+	attrsOk.Set("frozen", .Bool(false))
+	let decOk = match enfDeny.Enforce(AuthRequest{
+		subject: "alice"
+		domain: "corp"
+		object: "/payroll/2026-q1"
+		action: "read"
+		attrs: attrsOk
+	}) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(decOk.allowed, "ABAC rule should allow finance clearance >= 3")
+	t.Equal(decOk.matchedRuleId, "allow-dept", "matched rule id")
+
+	// When frozen == true, deny-override blocks despite matching allow-dept
+	let attrsFrozen: Map[String, expr.ExprValue] = [:]
+	attrsFrozen.Set("dept", .Str("finance"))
+	attrsFrozen.Set("clearance", .Int(4))
+	attrsFrozen.Set("frozen", .Bool(true))
+	let decFrozen = match enfDeny.Enforce(AuthRequest{
+		subject: "alice"
+		domain: "corp"
+		object: "/payroll/2026-q1"
+		action: "read"
+		attrs: attrsFrozen
+	}) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(!decFrozen.allowed, "deny-override must block when frozen")
+	t.Equal(decFrozen.matchedRuleId, "deny-frozen", "matched deny rule id")
+
+	// 2. AllowOverride combiner
+	let enfAllow = match PolicyBuilder.New()
+		.WithCombineStrategy(.AllowOverride)
+		.Deny("d1", "alice", "corp", "/docs/*", "read", "")
+		.Allow("a1", "alice", "corp", "/docs/public", "read", "")
+		.BuildEnforcer() {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(
+		enfAllow.IsAllowed(AuthRequest{
+			subject: "alice"
+			domain: "corp"
+			object: "/docs/public"
+			action: "read"
+		}),
+		"allow-override should allow matching allow rule",
+	)
+
+	// 3. Priority combiner (lower number = higher priority; tie breaks to Deny)
+	let enfPrio = match PolicyBuilder.New()
+		.WithCombineStrategy(.Priority)
+		.DenyWithPriority("d-low", "alice", "corp", "/docs/*", "read", "", 50)
+		.AllowWithPriority("a-high", "alice", "corp", "/docs/vip", "read", "", 10)
+		.AllowWithPriority("a-tie", "bob", "corp", "/docs/tie", "read", "", 20)
+		.DenyWithPriority("d-tie", "bob", "corp", "/docs/tie", "read", "", 20)
+		.BuildEnforcer() {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let dVip = match enfPrio.Enforce(AuthRequest{
+		subject: "alice"
+		domain: "corp"
+		object: "/docs/vip"
+		action: "read"
+	}) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(dVip.allowed, "higher priority (10 < 50) allow should win")
+	t.Equal(dVip.matchedRuleId, "a-high", "matched high priority rule")
+
+	let dTie = match enfPrio.Enforce(AuthRequest{
+		subject: "bob"
+		domain: "corp"
+		object: "/docs/tie"
+		action: "read"
+	}) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(!dTie.allowed, "equal priority tie must fail-closed to deny")
+	t.Equal(dTie.matchedRuleId, "d-tie", "matched tie deny rule")
+}
+
+@Test
+fun TestRebacGraphImplicationsUsersetAndParentInheritance(t: ^testing.Test) {
+	let enf = match PolicyBuilder.New()
+		.AddImplication("owner", "editor")
+		.AddImplication("editor", "viewer")
+		.AddParentInheritance("parent", "viewer", "viewer")
+		.AddRelation("user:alice", "member", "group:eng", "acme")
+		.AddRelation("group:eng#member", "owner", "folder:root", "acme")
+		.AddRelation("doc:spec", "parent", "folder:root", "acme")
+		.Allow("rebac-view", "*", "acme", "rebac:viewer", "read", "")
+		.BuildEnforcer() {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	let ok = match enf.CheckRelation("user:alice", "viewer", "doc:spec", "acme") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(ok, "transitive userset + implication + parent inheritance should grant viewer")
+
+	let dec = match enf.Enforce(AuthRequest{
+		subject: "user:alice"
+		domain: "acme"
+		object: "doc:spec"
+		action: "read"
+	}) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(dec.allowed, "unified enforce with rebac:viewer should allow")
+
+	let crossOk = match enf.CheckRelation("user:alice", "viewer", "doc:spec", "other_tenant") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(!crossOk, "ReBAC relation must not leak across tenants")
+}
+
+@Test
+fun TestCasbinLoaderAtomicHotReloadAndStore(t: ^testing.Test) {
+	let csvV1 = """
+		# Initial policies
+		p, editor, acme, /articles/*, read, allow, "", 100, r-read
+		g, alice, editor, acme
+
+		"""
+	let store = MemoryPolicyStore.New(SAMPLE_MODEL_CONF, csvV1)
+	let enf = match Enforcer.FromStore(store) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	t.Equal(enf.SnapshotVersion(), 1, "initial snapshot version")
+	t.Assert(
+		enf.IsAllowed(AuthRequest{
+			subject: "alice"
+			domain: "acme"
+			object: "/articles/1"
+			action: "read"
+		}),
+		"v1 read allowed",
+	)
+	t.Assert(
+		!enf.IsAllowed(AuthRequest{
+			subject: "alice"
+			domain: "acme"
+			object: "/articles/1"
+			action: "write"
+		}),
+		"v1 write denied",
+	)
+
+	let csvV2 = """
+		p, editor, acme, /articles/*, read|write, allow, "attrs.level >= 2", 100, r-rw
+		g, alice, editor, acme
+
+		"""
+	match store.SavePoliciesCsv(csvV2) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let newVer = match enf.ReloadFromStore(store) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(newVer, 2, "reloaded snapshot version")
+
+	let attrs: Map[String, expr.ExprValue] = [:]
+	attrs.Set("level", .Int(2))
+	let decV2 = match enf.Enforce(AuthRequest{
+		subject: "alice"
+		domain: "acme"
+		object: "/articles/1"
+		action: "write"
+		attrs: attrs
+	}) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(decV2.allowed, "v2 write with level >= 2 allowed")
+	t.Equal(decV2.snapshotVersion, 2, "decision carries snapshot version 2")
+
+	// Failed reload (malformed ABAC expr) MUST leave live snapshot v2 intact!
+	let badCsv = #"p, editor, acme, /articles/*, write, allow, "attrs.level >= ", 100, bad-rule\#n"#
+	match enf.ReloadCsv(badCsv) {
+		.Ok(_) => t.Fail("expected ReloadCsv to fail on malformed expr")
+		.Err(e) => t.Equal(e.kind.ToString(), "InvalidExpression", "invalid expr error kind")
+	}
+	t.Equal(enf.SnapshotVersion(), 2, "failed reload must preserve v2 snapshot")
+	t.Assert(
+		enf.IsAllowed(AuthRequest{
+			subject: "alice"
+			domain: "acme"
+			object: "/articles/1"
+			action: "write"
+			attrs: attrs
+		}),
+		"v2 snapshot still active after failed reload",
+	)
+
+	let serialized = SerializePoliciesCsv(enf.Snapshot())
+	let reparsed = match ParsePoliciesCsv(serialized) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(reparsed.rules.Len(), 1, "roundtrip rules len")
+	t.Equal(reparsed.roleBindings.Len(), 1, "roundtrip roles len")
+}
+
+@Test
+fun TestAdversarialCycleDosMaxDepthAndMalformedInputs(t: ^testing.Test) {
+	// 1. ReBAC cycle DoS: doc:a -> parent -> doc:b -> parent -> doc:a
+	let cycleEnf = match PolicyBuilder.New()
+		.AddParentInheritance("parent", "viewer", "viewer")
+		.AddRelation("doc:a", "parent", "doc:b", "acme")
+		.AddRelation("doc:b", "parent", "doc:a", "acme")
+		.BuildEnforcer() {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	match cycleEnf.CheckRelation("user:eve", "viewer", "doc:a", "acme") {
+		.Ok(_) => t.Fail("expected CycleDetected error on cyclic ReBAC graph")
+		.Err(e) => t.Equal(e.kind.ToString(), "CycleDetected", "cycle detected kind")
+	}
+	t.Assert(
+		!cycleEnf.IsAllowed(AuthRequest{
+			subject: "user:eve"
+			domain: "acme"
+			object: "doc:a"
+			action: "read"
+			requiredRelation: "viewer"
+		}),
+		"cyclic ReBAC must fail-closed",
+	)
+
+	// 2. ReBAC depth > MAX_REBAC_DEPTH (16): 20-node parent chain
+	var deepBuilder = PolicyBuilder.New().AddParentInheritance("parent", "viewer", "viewer")
+	var i = 0
+	for i < 20 {
+		deepBuilder = deepBuilder.AddRelation("n" + i.ToString(), "parent", "n" + (i + 1).ToString(), "acme")
+		i += 1
+	}
+	deepBuilder = deepBuilder.AddRelation("user:alice", "viewer", "n20", "acme")
+	let deepEnf = match deepBuilder.BuildEnforcer() {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	match deepEnf.CheckRelation("user:alice", "viewer", "n0", "acme") {
+		.Ok(_) => t.Fail("expected MaxDepthExceeded on 20-hop ReBAC chain")
+		.Err(e) => t.Equal(e.kind.ToString(), "MaxDepthExceeded", "max depth kind")
+	}
+
+	// 3. RBAC role cycle DoS (r1 -> r2 -> r1) terminates cleanly without infinite loop
+	let rbacCycle = match PolicyBuilder.New()
+		.AddRoleInDomain("alice", "r1", "acme")
+		.AddRoleInDomain("r1", "r2", "acme")
+		.AddRoleInDomain("r2", "r1", "acme")
+		.Allow("ok", "r2", "acme", "/x", "read", "")
+		.BuildEnforcer() {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(
+		rbacCycle.IsAllowed(AuthRequest{
+			subject: "alice"
+			domain: "acme"
+			object: "/x"
+			action: "read"
+		}),
+		"RBAC cycle handled safely",
+	)
+
+	// 4. Malformed CSV cases
+	match ParsePoliciesCsv("p, alice, acme, /x, read, \"unclosed") {
+		.Ok(_) => t.Fail("expected error on unclosed quote")
+		.Err(e) => t.Equal(e.kind.ToString(), "InvalidCsv", "unclosed quote error")
+	}
+	match ParsePoliciesCsv("p, alice, acme, /x, read, permit") {
+		.Ok(_) => t.Fail("expected error on invalid effect 'permit'")
+		.Err(e) => t.Equal(e.kind.ToString(), "InvalidCsv", "invalid effect error")
+	}
+	match ParsePoliciesCsv(#"p, alice, acme, /x, read, allow, "", not_an_int"#) {
+		.Ok(_) => t.Fail("expected error on invalid integer priority")
+		.Err(e) => t.Equal(e.kind.ToString(), "InvalidCsv", "invalid priority error")
+	}
+	match ParsePoliciesCsv("x, unknown, record") {
+		.Ok(_) => t.Fail("expected error on unknown CSV tag")
+		.Err(e) => t.Equal(e.kind.ToString(), "InvalidCsv", "unknown tag error")
+	}
+
+	// 5. Non-bool ABAC expr fails closed
+	let nonBoolEnf = match PolicyBuilder.New().Allow("nb", "alice", "acme", "/x", "read", "1 + 2").BuildEnforcer() {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(
+		!nonBoolEnf.IsAllowed(AuthRequest{
+			subject: "alice"
+			domain: "acme"
+			object: "/x"
+			action: "read"
+		}),
+		"non-bool ABAC must fail-closed",
+	)
+}
+
+@Test
+fun TestAdversarialModelConfUsersetCycleAndExprLimits(t: ^testing.Test) {
+	// 1. Model conf parsing for priority & allow-override + invalid conf rejection
+	let prioConf = """
+		[request_definition]
+		r = sub, dom, obj, act
+		[policy_definition]
+		p = sub, dom, obj, act, eft
+		[policy_effect]
+		e = priority(p.eft) || deny
+
+		"""
+	let parsedPrio = match ParseModelConf(prioConf) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(parsedPrio.combineStrategy.ToString(), "priority", "priority model strategy")
+
+	match ParseModelConf("") {
+		.Ok(_) => t.Fail("empty conf must fail")
+		.Err(e) => t.Equal(e.kind.ToString(), "InvalidModel", "empty conf error kind")
+	}
+	match ParseModelConf("[unknown_sec]\nx = 1\n") {
+		.Ok(_) => t.Fail("unknown section must fail")
+		.Err(e) => t.Equal(e.kind.ToString(), "InvalidModel", "unknown section error kind")
+	}
+
+	// 2. ReBAC userset cycle: group:a#member -> member -> group:b -> group:b#member -> member -> group:a
+	let usCycle = match PolicyBuilder.New()
+		.AddRelation("group:b#member", "member", "group:a", "acme")
+		.AddRelation("group:a#member", "member", "group:b", "acme")
+		.BuildEnforcer() {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	match usCycle.CheckRelation("user:eve", "member", "group:a", "acme") {
+		.Ok(_) => t.Fail("expected CycleDetected on userset cycle")
+		.Err(e) => t.Equal(e.kind.ToString(), "CycleDetected", "userset cycle kind")
+	}
+
+	// 3. Tight ExprLimits step budget fails closed cleanly
+	var tight = expr.ExprLimits.Default()
+	tight.maxSteps = 2
+	let tightEnf = match PolicyBuilder.New()
+		.WithExprLimits(tight)
+		.Allow("t1", "alice", "acme", "/x", "read", "attrs.a + attrs.b + attrs.c + attrs.d > 0")
+		.BuildEnforcer() {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let attrs: Map[String, expr.ExprValue] = [:]
+	attrs.Set("a", .Int(1))
+	attrs.Set("b", .Int(2))
+	attrs.Set("c", .Int(3))
+	attrs.Set("d", .Int(4))
+	t.Assert(
+		!tightEnf.IsAllowed(AuthRequest{
+			subject: "alice"
+			domain: "acme"
+			object: "/x"
+			action: "read"
+			attrs: attrs
+		}),
+		"expr step limit exhaustion must fail-closed",
+	)
+}

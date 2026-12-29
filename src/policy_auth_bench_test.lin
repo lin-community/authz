@@ -1,0 +1,77 @@
+//! Micro-benchmarks for `policy-auth` RBAC, ABAC (`expr`), and ReBAC evaluation.
+
+@file:When(BuildTarget.IS_TEST)
+
+import expr
+import std.testing
+
+@Bench
+fun BenchPolicyRbacEnforce(b: ^testing.Bench) {
+	let enf = match PolicyBuilder.New()
+		.AddRoleInDomain("alice", "team_lead", "acme")
+		.AddRoleInDomain("team_lead", "admin", "acme")
+		.Allow("r1", "admin", "acme", "/api/v1/*", "read|write", "")
+		.Deny("r2", "admin", "acme", "/api/v1/secret", "*", "")
+		.BuildEnforcer() {
+		.Ok(e) => e
+		.Err(_) => return
+	}
+	let req = AuthRequest{
+		subject: "alice"
+		domain: "acme"
+		object: "/api/v1/orders"
+		action: "write"
+	}
+	b.Iter { => b.Keep(enf.IsAllowed(req)) }
+}
+
+@Bench
+fun BenchPolicyAbacCompiledExprEnforce(b: ^testing.Bench) {
+	let enf = match PolicyBuilder.New()
+		.Allow(
+			"abac1",
+			"alice",
+			"acme",
+			"/payroll/:id",
+			"read",
+			#"attrs.dept == "finance" && attrs.clearance >= 3 && !attrs.frozen"#,
+		)
+		.BuildEnforcer() {
+		.Ok(e) => e
+		.Err(_) => return
+	}
+	let attrs: Map[String, expr.ExprValue] = [:]
+	attrs.Set("dept", .Str("finance"))
+	attrs.Set("clearance", .Int(4))
+	attrs.Set("frozen", .Bool(false))
+	let req = AuthRequest{
+		subject: "alice"
+		domain: "acme"
+		object: "/payroll/2026-q4"
+		action: "read"
+		attrs: attrs
+	}
+	b.Iter { => b.Keep(enf.IsAllowed(req)) }
+}
+
+@Bench
+fun BenchPolicyRebacMultiHop(b: ^testing.Bench) {
+	let enf = match PolicyBuilder.New()
+		.AddImplication("owner", "editor")
+		.AddImplication("editor", "viewer")
+		.AddParentInheritance("parent", "viewer", "viewer")
+		.AddRelation("user:alice", "member", "group:eng", "acme")
+		.AddRelation("group:eng#member", "owner", "folder:root", "acme")
+		.AddRelation("doc:spec", "parent", "folder:root", "acme")
+		.BuildEnforcer() {
+		.Ok(e) => e
+		.Err(_) => return
+	}
+	b.Iter { =>
+		let ok = match enf.CheckRelation("user:alice", "viewer", "doc:spec", "acme") {
+			.Ok(v) => v
+			.Err(_) => false
+		}
+		b.Keep(ok)
+	}
+}

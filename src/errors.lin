@@ -1,0 +1,56 @@
+//! Error types for `policy-auth`.
+
+/// Categorized error kinds returned by model parsing, CSV loading, ReBAC traversal, and enforcement.
+pub enum PolicyErrorKind {
+	InvalidModel
+	InvalidCsv
+	InvalidExpression
+	CycleDetected
+	MaxDepthExceeded
+	StorageError
+	InvalidRequest
+	NotFound
+	SnapshotError
+}
+
+def PolicyErrorKind: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidModel => "InvalidModel"
+			.InvalidCsv => "InvalidCsv"
+			.InvalidExpression => "InvalidExpression"
+			.CycleDetected => "CycleDetected"
+			.MaxDepthExceeded => "MaxDepthExceeded"
+			.StorageError => "StorageError"
+			.InvalidRequest => "InvalidRequest"
+			.NotFound => "NotFound"
+			.SnapshotError => "SnapshotError"
+		}
+	}
+}
+
+/// Structured authorization error with optional 1-based source line number.
+pub struct PolicyError {
+	pub kind: PolicyErrorKind
+	pub message: String
+	pub line: I64 = 0
+}
+
+def PolicyError {
+	pub fun New(kind: PolicyErrorKind, message: String) -> PolicyError {
+		PolicyError{ kind: kind; message: message; line: 0 }
+	}
+
+	pub fun AtLine(kind: PolicyErrorKind, line: I64, message: String) -> PolicyError {
+		PolicyError{ kind: kind; message: message; line: line }
+	}
+}
+
+def PolicyError: ToString {
+	pub fun ToString(self) -> String {
+		if self.line > 0 {
+			return self.kind.ToString() + " (line " + self.line.ToString() + "): " + self.message
+		}
+		self.kind.ToString() + ": " + self.message
+	}
+}
