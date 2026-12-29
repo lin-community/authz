@@ -1,21 +1,32 @@
 # policy-auth
 
-Pure-Lin unified authorization engine combining **RBAC**, **Multi-Tenant Domain isolation**, **ABAC** (powered by `lin-community/expr` bounded bytecode VM), and **ReBAC** relation graphs with cycle & depth protection (`MAX_REBAC_DEPTH = 16`).
+English | [简体中文](README.zh-CN.md)
+
+Pure-Lin unified authorization engine (`v0.1.0`, `Lin >= 0.22.0`) combining **RBAC**, **Multi-Tenant Domain isolation**, **ABAC** (powered by `lin-community/expr` bounded bytecode VM), and **ReBAC** relation graphs with cycle and depth protection (`MAX_REBAC_DEPTH = 16`).
 
 ## Features
 
 - **Unified Access Control Models**:
-  - **RBAC**: Transitive role inheritance (`g, user, role, domain`) and resource groups (`g2, resource, group, domain`) with strict tenant boundary enforcement and cycle detection.
-  - **Multi-Tenant Domains**: Explicit tenant scoping on policies, role bindings, and ReBAC tuples; prevents cross-tenant privilege escalation.
+  - **RBAC**: Transitive role inheritance (`g, user, role, domain`) and resource groups (`g2, resource, group, domain`) with strict tenant boundary enforcement and cycle detection (`MAX_ROLE_DEPTH = 16`).
+  - **Multi-Tenant Domains**: Explicit tenant scoping on policies, role bindings, and ReBAC tuples to prevent cross-tenant privilege escalation.
   - **ABAC**: Pre-compiled `expr.Program` conditions evaluated inside hard CPU/memory/depth limits (`expr.ExprLimits`), failing closed on non-boolean results or runtime errors.
-  - **ReBAC**: Zanzibar-style relation tuples (`r, subject, relation, object, domain`), relation implications (`owner -> editor -> viewer`), userset indirection (`group:eng#member`), and parent inheritance (`doc -> parent -> folder`) guarded by `MAX_REBAC_DEPTH = 16` and visited-set cycle detection.
+  - **ReBAC**: Zanzibar-style relation tuples (`r, subject, relation, object, domain`), relation implications (`owner -> editor -> viewer`), userset indirection (`group:eng#member`), and parent inheritance (`doc -> parent -> folder`) guarded by `MAX_REBAC_DEPTH = 16`, `MAX_REBAC_VISITS = 512`, and visited-set cycle detection (`CycleDetected`).
 - **Casbin-Compatible Loaders & Fluent Builder**:
-  - Load `.conf` model definitions and `.csv` policy tables (`p`, `g`, `g2`, `r`, `ri`, `rh`), or compose policies programmatically via `PolicyBuilder`.
+  - Load `.conf` model definitions and `.csv` policy tables (`p`, `g`, `g2`, `r`, `ri`, `rh`) via `ParseModelConf` / `ParsePoliciesCsv`, or compose policies programmatically via `PolicyBuilder`.
 - **Policy Combiners & Decision Audit Trace**:
   - `DenyOverride` (fail-closed default), `AllowOverride`, and `Priority` (lowest numeric priority wins; `Deny` breaks ties).
   - Every `Enforce` returns a structured `AuthDecision` containing `allowed`, `matchedRuleId`, `effect`, `reason`, `snapshotVersion`, and step-by-step `trace`.
 - **Atomic Hot-Reload & DIP Storage**:
   - `PolicyStore` trait (`MemoryPolicyStore` included) and `Enforcer.ReloadFromStore` validate and compile the full candidate snapshot before atomically swapping it under `sync.RwLock`. Invalid CSV or expressions leave the live snapshot intact.
+
+## Installation
+
+Add `policy-auth` to your `lin.toml` (requires `lin = ">=0.22.0"`):
+
+```toml
+[dependencies]
+policy_auth = { pkg = "lin-community/policy-auth", version = ">=0.1.0" }
+```
 
 ## Quick Start
 
@@ -42,6 +53,22 @@ let decision = try enforcer.Enforce(policy_auth.AuthRequest{
 // decision.allowed == true
 ```
 
+## Benchmarks
+
+Verified on `Lin 0.22.0-dev` snapshot (native, commit `d4ca02e`):
+
+| Benchmark | Time |
+| --- | --- |
+| `BenchPolicyRbacEnforce` | `5.3 us` |
+| `BenchPolicyAbacCompiledExprEnforce` | `9.6 us` |
+| `BenchPolicyRebacMultiHop` | `4.1 us` |
+
+## Cross-Target Support & Scope
+
+- Checked with zero warnings on `native --include-tests`, `x86_64-linux`, and `wasm32-wasi`.
+- Dependency: `lin-community/expr` (`>=0.1.2`).
+- Resource limits include `MAX_REBAC_DEPTH = 16`, `MAX_ROLE_DEPTH = 16`, `MAX_REBAC_VISITS = 512`, and `MAX_POLICY_RULES = 100000`. Persistent backing stores can be plugged in via the `PolicyStore` trait (`MemoryPolicyStore` is included out of the box).
+
 ## Verification
 
 ```bash
@@ -50,9 +77,8 @@ lin check --deny-warnings --include-tests .
 lin check --target x86_64-linux --deny-warnings .
 lin check --target wasm32-wasi --deny-warnings .
 lin test --no-cache .
-lin bench .
 ```
 
 ## License
 
-Apache-2.0
+Apache-2.0 — see [LICENSE](LICENSE).
