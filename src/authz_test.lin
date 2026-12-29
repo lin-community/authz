@@ -1,4 +1,4 @@
-//! Unit and adversarial security tests for `policy-auth`.
+//! Unit and adversarial security tests for `authz`.
 
 @file:When(BuildTarget.IS_TEST)
 

@@ -1,4 +1,4 @@
-# policy-auth
+# authz
 
 [English](README.md) | 简体中文
 
@@ -25,16 +25,16 @@
 
 ```toml
 [dependencies]
-policy_auth = { pkg = "lin-community/policy-auth", version = ">=0.1.0" }
+authz = { pkg = "lin-community/authz", version = ">=0.1.0" }
 ```
 
 ## 快速上手
 
 ```lin
 import expr
-import policy_auth
+import authz
 
-let enforcer = try policy_auth.PolicyBuilder.New()
+let enforcer = try authz.PolicyBuilder.New()
 	.WithCombineStrategy(.DenyOverride)
 	.AddRoleInDomain("alice", "editor", "acme")
 	.Allow("r1", "editor", "acme", "/docs/*", "read|write", "attrs.clearance >= 2")
@@ -43,7 +43,7 @@ let enforcer = try policy_auth.PolicyBuilder.New()
 
 var attrs: Map[String, expr.ExprValue] = [:]
 attrs.Set("clearance", .Int(3))
-let decision = try enforcer.Enforce(policy_auth.AuthRequest{
+let decision = try enforcer.Enforce(authz.AuthRequest{
 	subject: "alice"
 	domain: "acme"
 	object: "/docs/design"

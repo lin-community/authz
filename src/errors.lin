@@ -1,4 +1,4 @@
-//! Error types for `policy-auth`.
+//! Error types for `authz`.
 
 /// Categorized error kinds returned by model parsing, CSV loading, ReBAC traversal, and enforcement.
 pub enum PolicyErrorKind {

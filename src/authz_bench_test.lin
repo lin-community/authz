@@ -1,4 +1,4 @@
-//! Micro-benchmarks for `policy-auth` RBAC, ABAC (`expr`), and ReBAC evaluation.
+//! Micro-benchmarks for `authz` RBAC, ABAC (`expr`), and ReBAC evaluation.
 
 @file:When(BuildTarget.IS_TEST)
 
