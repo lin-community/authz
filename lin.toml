@@ -1,7 +1,7 @@
 [package]
 name = "authz"
-version = "0.1.2"
-lin = ">=0.22.0-rc.1"
+version = "0.1.3"
+lin = ">=0.22.0"
 entry = "src"
 description = "Pure-Lin unified RBAC, multi-tenant domain, ABAC (safe expr VM), and ReBAC authorization engine with Casbin-style model/CSV loading, atomic hot-reload snapshots, policy combiners, and audit traces."
 description_zh = "纯 Lin 统一权限引擎：支持 RBAC、多租户域隔离、ABAC（基于 expr 安全虚拟机）与 ReBAC 关系图（带环路与深度防线），提供 Casbin 风格 .conf/.csv 加载、原子热更新快照、组合策略与决策审计轨迹。"
