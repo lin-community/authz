@@ -1,0 +1,292 @@
+//! ABAC expression environment mask analysis and lazy evaluation helpers.
+
+import expr
+
+const ENV_ATTRS: U32 = 1u32 << 0
+const ENV_ROLES: U32 = 1u32 << 1
+const ENV_SUB: U32 = 1u32 << 2
+const ENV_DOM: U32 = 1u32 << 3
+const ENV_OBJ: U32 = 1u32 << 4
+const ENV_ACT: U32 = 1u32 << 5
+const ENV_R_SUB: U32 = 1u32 << 6
+const ENV_R_DOM: U32 = 1u32 << 7
+const ENV_R_OBJ: U32 = 1u32 << 8
+const ENV_R_ACT: U32 = 1u32 << 9
+const ENV_FLAT_ATTRS: U32 = 1u32 << 10
+const ENV_ALL: U32 = (1u32 << 11) - 1u32
+
+@Inline
+@NoGC
+fun IsIdentStartByte(b: U8) -> Bool {
+	(b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'_'
+}
+
+@Inline
+@NoGC
+fun IsIdentContByte(b: U8) -> Bool {
+	IsIdentStartByte(b) || (b >= b'0' && b <= b'9')
+}
+
+@Inline
+@NoGC
+fun BytesEqLit(bs: Slice[U8], start: I64, len: I64, lit: String) -> Bool {
+	let lbs = lit.Bytes()
+	if len != lbs.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < len {
+		if bs[start + i] != lbs[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+@NoGC
+fun SkipQuotedLiteral(bs: Slice[U8], start: I64, n: I64, quote: U8) -> I64 {
+	var i = start + 1
+	for i < n {
+		let c = bs[i]
+		if c == b'\\' {
+			i += 2
+		} else if c == quote {
+			return i + 1
+		} else {
+			i += 1
+		}
+	}
+	i
+}
+
+@NoGC
+fun ClassifyAbacIdent(bs: Slice[U8], start: I64, len: I64) -> U32 {
+	if BytesEqLit(bs, start, len, "attrs") {
+		return ENV_ATTRS
+	}
+	if BytesEqLit(bs, start, len, "roles") {
+		return ENV_ROLES
+	}
+	if BytesEqLit(bs, start, len, "sub") {
+		return ENV_SUB
+	}
+	if BytesEqLit(bs, start, len, "dom") {
+		return ENV_DOM
+	}
+	if BytesEqLit(bs, start, len, "obj") {
+		return ENV_OBJ
+	}
+	if BytesEqLit(bs, start, len, "act") {
+		return ENV_ACT
+	}
+	if BytesEqLit(bs, start, len, "r_sub") {
+		return ENV_R_SUB
+	}
+	if BytesEqLit(bs, start, len, "r_dom") {
+		return ENV_R_DOM
+	}
+	if BytesEqLit(bs, start, len, "r_obj") {
+		return ENV_R_OBJ
+	}
+	if BytesEqLit(bs, start, len, "r_act") {
+		return ENV_R_ACT
+	}
+	if BytesEqLit(bs, start, len, "true") || BytesEqLit(bs, start, len, "false") ||
+			BytesEqLit(bs, start, len, "null") || BytesEqLit(bs, start, len, "nil") ||
+			BytesEqLit(bs, start, len, "in") || BytesEqLit(bs, start, len, "and") ||
+			BytesEqLit(bs, start, len, "or") || BytesEqLit(bs, start, len, "not") {
+		return 0u32
+	}
+	ENV_FLAT_ATTRS
+}
+
+@NoGC
+fun IsCallLookahead(bs: Slice[U8], idx: I64, n: I64) -> Bool {
+	var look = idx
+	for look < n && IsAsciiWs(bs[look]) {
+		look += 1
+	}
+	look < n && bs[look] == b'('
+}
+
+/// Conservatively computes which `expr.Env` bindings a compiled ABAC condition can possibly read.
+/// Guarantees zero false negatives: any non-keyword/non-reserved top-level identifier sets `ENV_FLAT_ATTRS`.
+@NoGC
+fun ComputeAbacEnvMask(src: String) -> U32 {
+	let bs = src.Bytes()
+	let n = bs.Len()
+	if n == 0 {
+		return 0u32
+	}
+	var mask: U32 = 0u32
+	var i: I64 = 0
+	var prevNonWs: U8 = 0u8
+	for i < n {
+		let b = bs[i]
+		if b == b'"' || b == b'\'' {
+			i = SkipQuotedLiteral(bs, i, n, b)
+			prevNonWs = b
+		} else if IsIdentStartByte(b) {
+			let start = i
+			i += 1
+			for i < n && IsIdentContByte(bs[i]) {
+				i += 1
+			}
+			if prevNonWs != b'.' && !IsCallLookahead(bs, i, n) {
+				mask = mask | ClassifyAbacIdent(bs, start, i - start)
+			}
+			prevNonWs = b'a'
+		} else if b >= 0x80u8 {
+			return ENV_ALL
+		} else {
+			if !IsAsciiWs(b) {
+				prevNonWs = b
+			}
+			i += 1
+		}
+	}
+	mask
+}
+
+fun IsReservedEnvKey(k: String) -> Bool {
+	k == "sub" || k == "dom" || k == "obj" || k == "act" || k == "attrs" || k == "roles" ||
+		k == "r_sub" || k == "r_dom" || k == "r_obj" || k == "r_act"
+}
+
+/// Populates only the `expr.Env` entries required by `neededMask` that have not yet been populated.
+fun PopulateAbacEnv(env: expr.Env, req: AuthRequest, var roles: RoleSet, neededMask: U32, var populatedMask: U32) {
+	let missing = neededMask & (ENV_ALL ^ populatedMask)
+	if missing == 0u32 {
+		return
+	}
+	if (missing & ENV_FLAT_ATTRS) != 0u32 {
+		for k, v in req.attrs {
+			if !IsReservedEnvKey(k) {
+				env.Set(k, v)
+			}
+		}
+	}
+	if (missing & ENV_ATTRS) != 0u32 {
+		env.Set("attrs", .Obj(req.attrs))
+	}
+	if (missing & ENV_ROLES) != 0u32 {
+		let roleList = List[expr.ExprValue].WithCapacity(roles.Len())
+		var i: I64 = 0
+		for i < roles.Len() {
+			roleList.Push(.Str(roles.At(i)))
+			i += 1
+		}
+		env.Set("roles", .Arr(roleList))
+	}
+	if (missing & ENV_SUB) != 0u32 {
+		env.Set("sub", .Str(req.subject))
+	}
+	if (missing & ENV_DOM) != 0u32 {
+		env.Set("dom", .Str(req.domain))
+	}
+	if (missing & ENV_OBJ) != 0u32 {
+		env.Set("obj", .Str(req.object))
+	}
+	if (missing & ENV_ACT) != 0u32 {
+		env.Set("act", .Str(req.action))
+	}
+	if (missing & ENV_R_SUB) != 0u32 {
+		env.Set("r_sub", .Str(req.subject))
+	}
+	if (missing & ENV_R_DOM) != 0u32 {
+		env.Set("r_dom", .Str(req.domain))
+	}
+	if (missing & ENV_R_OBJ) != 0u32 {
+		env.Set("r_obj", .Str(req.object))
+	}
+	if (missing & ENV_R_ACT) != 0u32 {
+		env.Set("r_act", .Str(req.action))
+	}
+	populatedMask = populatedMask | missing
+}
+
+@Inline
+fun GetOrInitAbacEnv(var abacEnvOpt: ?expr.Env, neededMask: U32) -> expr.Env {
+	match abacEnvOpt {
+		.Some(e) => e
+		.None => {
+			let cap = if neededMask == ENV_ATTRS { 1 } else { 4 }
+			let fresh = Map[String, expr.ExprValue].WithCapacity(cap)
+			abacEnvOpt = .Some(fresh)
+			fresh
+		}
+	}
+}
+
+/// Evaluates a compiled ABAC program for `IsAllowed` (fail-closed on non-bool or runtime error).
+fun EvalAbacFast(
+	prog: expr.Program,
+	req: AuthRequest,
+	var roles: RoleSet,
+	neededMask: U32,
+	var abacEnvOpt: ?expr.Env,
+	var populatedMask: U32,
+) -> Bool {
+	let env = GetOrInitAbacEnv(var abacEnvOpt, neededMask)
+	PopulateAbacEnv(env, req, var roles, neededMask, var populatedMask)
+	let val = match prog.Eval(env) {
+		.Ok(v) => v
+		.Err(_) => return false
+	}
+	match val {
+		.Bool(condOk) => condOk
+		_ => false
+	}
+}
+
+/// Evaluates a compiled ABAC program for `Enforce`, appending audit trace steps.
+fun EvalAbacTraced(
+	prog: expr.Program,
+	rule: PolicyRule,
+	req: AuthRequest,
+	var roles: RoleSet,
+	neededMask: U32,
+	var abacEnvOpt: ?expr.Env,
+	var populatedMask: U32,
+	trace: List[TraceStep],
+) -> Bool {
+	let env = GetOrInitAbacEnv(var abacEnvOpt, neededMask)
+	PopulateAbacEnv(env, req, var roles, neededMask, var populatedMask)
+	let val = match prog.Eval(env) {
+		.Ok(v) => v
+		.Err(e) => {
+			trace.Push(TraceStep{
+				layer: "abac"
+				ruleId: rule.id
+				matched: false
+				effect: "deny"
+				detail: "fail-closed: ABAC runtime error: " + e.ToString()
+			})
+			return false
+		}
+	}
+	match val {
+		.Bool(condOk) => {
+			let resStr = if condOk { "true" } else { "false" }
+			trace.Push(TraceStep{
+				layer: "abac"
+				ruleId: rule.id
+				matched: condOk
+				effect: rule.effect.ToString()
+				detail: "expr '" + rule.conditionExpr + "' => " + resStr
+			})
+			condOk
+		}
+		_ => {
+			trace.Push(TraceStep{
+				layer: "abac"
+				ruleId: rule.id
+				matched: false
+				effect: "deny"
+				detail: "fail-closed: ABAC expression returned non-Bool"
+			})
+			false
+		}
+	}
+}

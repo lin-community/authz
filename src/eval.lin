@@ -1,0 +1,427 @@
+//! RBAC/ABAC/ReBAC enforcement evaluation engines (fast boolean and full-trace paths).
+
+import expr
+
+@Inline
+fun MatchCompiledSubject(
+	meta: CompiledRuleMeta,
+	hasRoleBindings: Bool,
+	var subjectRoles: RoleSet,
+	reqSubject: String,
+	ruleSubject: String,
+) -> Bool {
+	if meta.subjectWildcard {
+		return true
+	}
+	if hasRoleBindings {
+		return subjectRoles.Has(ruleSubject)
+	}
+	ruleSubject == reqSubject
+}
+
+/// Checks required ReBAC relation for `EvaluateAllowed`: returns -1 (deny), 1 (allow), 0 (continue).
+fun CheckRequiredRelationFast(st: ^EnforcerState, req: AuthRequest) -> I64 {
+	let hasRel = match CheckRelationCompiled(st, req.subject, req.requiredRelation, req.object, req.domain) {
+		.Ok(v) => v
+		.Err(_) => return -1
+	}
+	if !hasRel {
+		return -1
+	}
+	if st.snap.rules.Len() == 0 {
+		return 1
+	}
+	0
+}
+
+/// Checks object match for `EvaluateAllowed`: returns -1 (fatal ReBAC error), 0 (no match), 1 (matched).
+fun MatchRuleObjectFast(
+	st: ^EnforcerState,
+	meta: CompiledRuleMeta,
+	ruleObj: String,
+	req: AuthRequest,
+	reqObjBs: Slice[U8],
+	hasResourceBindings: Bool,
+	var objectGroups: RoleSet,
+) -> I64 {
+	if meta.objectKind == OBJ_REBAC {
+		return match CheckRelationCompiled(st, req.subject, meta.rebacRel, req.object, req.domain) {
+			.Ok(ok) => if ok { 1 } else { 0 }
+			.Err(_) => -1
+		}
+	}
+	if MatchCompiledStaticObject(meta, req.object, reqObjBs, ruleObj) {
+		return 1
+	}
+	if hasResourceBindings && objectGroups.Has(ruleObj) {
+		return 1
+	}
+	0
+}
+
+/// Fast-path authorization evaluation with zero audit-trace allocations.
+fun EvaluateAllowed(st: ^EnforcerState, req: AuthRequest) -> Bool {
+	if req.subject.Len() == 0 || req.object.Len() == 0 || req.action.Len() == 0 {
+		return false
+	}
+	let reqObjBs = req.object.Bytes()
+	let reqActBs = req.action.Bytes()
+	if HasControlCharBytes(req.subject.Bytes()) || HasControlCharBytes(req.domain.Bytes()) ||
+			HasInvalidObjectBytes(reqObjBs) || HasControlCharBytes(reqActBs) {
+		return false
+	}
+	let snap = st.snap
+
+	if req.requiredRelation.Len() > 0 {
+		let relStatus = CheckRequiredRelationFast(st, req)
+		if relStatus != 0 {
+			return relStatus > 0
+		}
+	}
+
+	let hasRoleBindings = snap.roleBindings.Len() > 0
+	var subjectRoles = RoleSet.Single(req.subject)
+	if hasRoleBindings {
+		if let .Err(_) = CollectRolesInto(snap.roleBindings, req.subject, req.domain, var subjectRoles) {
+			return false
+		}
+	}
+	let hasResourceBindings = snap.resourceBindings.Len() > 0
+	var objectGroups = RoleSet.Single(req.object)
+	if hasResourceBindings {
+		if let .Err(_) = CollectRolesInto(snap.resourceBindings, req.object, req.domain, var objectGroups) {
+			return false
+		}
+	}
+
+	let reqDomainInvalid = IsInvalidRequestDomain(req.domain)
+	var abacEnvOpt: ?expr.Env = .None
+	var populatedMask: U32 = 0u32
+	var hasAllow = false
+	var hasDeny = false
+	var hasBest = false
+	var bestPriority: I64 = 0
+	var bestEffect = Effect.Deny
+
+	let ruleCount = snap.rules.Len()
+	var ri: I64 = 0
+	for ri < ruleCount {
+		let rule = snap.rules[ri]
+		let meta = st.ruleMetas[ri]
+		ri += 1
+
+		if !MatchCompiledDomain(meta, req.domain, reqDomainInvalid, rule.domain) {
+			continue
+		}
+		if !MatchCompiledSubject(meta, hasRoleBindings, var subjectRoles, req.subject, rule.subject) {
+			continue
+		}
+		if !MatchCompiledAction(meta, req.action) {
+			continue
+		}
+
+		let objStatus = MatchRuleObjectFast(st, meta, rule.object, req, reqObjBs, hasResourceBindings, var objectGroups)
+		if objStatus < 0 {
+			return false
+		}
+		if objStatus == 0 {
+			continue
+		}
+
+		if let .Some(prog) = rule.compiled {
+			if !EvalAbacFast(prog, req, var subjectRoles, meta.abacMask, var abacEnvOpt, var populatedMask) {
+				continue
+			}
+		}
+
+		if rule.effect == .Allow {
+			hasAllow = true
+		} else {
+			hasDeny = true
+			if snap.model.combineStrategy == .DenyOverride {
+				return false
+			}
+		}
+
+		if !hasBest || rule.priority < bestPriority {
+			hasBest = true
+			bestPriority = rule.priority
+			bestEffect = rule.effect
+		} else if rule.priority == bestPriority && rule.effect == .Deny && bestEffect != .Deny {
+			bestEffect = .Deny
+		}
+	}
+
+	match snap.model.combineStrategy {
+		.DenyOverride => !hasDeny && hasAllow
+		.AllowOverride => hasAllow
+		.Priority => hasBest && bestEffect == .Allow
+	}
+}
+
+fun BuildCombinedDecision(
+	snap: PolicySnapshot,
+	hasAllow: Bool,
+	firstAllowId: String,
+	hasDeny: Bool,
+	firstDenyId: String,
+	hasBest: Bool,
+	bestPriority: I64,
+	bestEffect: Effect,
+	bestRuleId: String,
+	trace: List[TraceStep],
+) -> AuthDecision {
+	var allowed = false
+	var finalEffect = Effect.Deny
+	var matchedId = ""
+	var reason = "no matching policy rule (default deny)"
+
+	match snap.model.combineStrategy {
+		.DenyOverride => {
+			if hasDeny {
+				allowed = false
+				finalEffect = .Deny
+				matchedId = firstDenyId
+				reason = "denied by rule '" + firstDenyId + "' (deny-override)"
+			} else if hasAllow {
+				allowed = true
+				finalEffect = .Allow
+				matchedId = firstAllowId
+				reason = "allowed by rule '" + firstAllowId + "' (deny-override)"
+			}
+		}
+		.AllowOverride => {
+			if hasAllow {
+				allowed = true
+				finalEffect = .Allow
+				matchedId = firstAllowId
+				reason = "allowed by rule '" + firstAllowId + "' (allow-override)"
+			} else if hasDeny {
+				allowed = false
+				finalEffect = .Deny
+				matchedId = firstDenyId
+				reason = "denied by rule '" + firstDenyId + "' (allow-override)"
+			}
+		}
+		.Priority => {
+			if hasBest {
+				matchedId = bestRuleId
+				finalEffect = bestEffect
+				allowed = bestEffect == .Allow
+				reason = (if allowed { "allowed" } else { "denied" }) + " by highest-priority rule '" +
+					bestRuleId + "' (priority=" + bestPriority.ToString() + ")"
+			}
+		}
+	}
+
+	trace.Push(TraceStep{
+		layer: "combiner"
+		ruleId: matchedId
+		matched: allowed
+		effect: finalEffect.ToString()
+		detail: snap.model.combineStrategy.ToString() + ": " + reason
+	})
+
+	AuthDecision{
+		allowed: allowed
+		matchedRuleId: matchedId
+		effect: finalEffect
+		reason: reason
+		snapshotVersion: snap.version
+		trace: trace
+	}
+}
+
+/// Full-trace authorization evaluation for `Enforcer.Enforce`.
+fun EvaluateEnforce(st: ^EnforcerState, req: AuthRequest) -> AuthDecision ! PolicyError {
+	if req.subject.Len() == 0 || req.object.Len() == 0 || req.action.Len() == 0 {
+		return .Err(PolicyError.New(.InvalidRequest, "subject, object, and action must be non-empty"))
+	}
+	let reqObjBs = req.object.Bytes()
+	let reqActBs = req.action.Bytes()
+	if HasControlCharBytes(req.subject.Bytes()) || HasControlCharBytes(req.domain.Bytes()) ||
+			HasControlCharBytes(reqObjBs) || HasControlCharBytes(reqActBs) {
+		return .Err(PolicyError.New(.InvalidRequest, "control character in authorization request"))
+	}
+	let snap = st.snap
+	let trace: List[TraceStep] = []
+
+	if HasPathTraversalBytes(reqObjBs) {
+		trace.Push(TraceStep{
+			layer: "request"
+			ruleId: ""
+			matched: false
+			effect: "deny"
+			detail: "rejected path traversal in object: " + req.object
+		})
+		return .Ok(AuthDecision{
+			allowed: false
+			matchedRuleId: ""
+			effect: .Deny
+			reason: "path traversal rejected"
+			snapshotVersion: snap.version
+			trace: trace
+		})
+	}
+
+	if req.requiredRelation.Len() > 0 {
+		let hasRel = try CheckRelationCompiled(st, req.subject, req.requiredRelation, req.object, req.domain)
+		trace.Push(TraceStep{
+			layer: "rebac"
+			ruleId: "req:" + req.requiredRelation
+			matched: hasRel
+			effect: if hasRel { "allow" } else { "deny" }
+			detail: req.subject + " -[" + req.requiredRelation + "]-> " + req.object + " @" + req.domain
+		})
+		if !hasRel {
+			return .Ok(AuthDecision{
+				allowed: false
+				matchedRuleId: ""
+				effect: .Deny
+				reason: "required ReBAC relation '" + req.requiredRelation + "' not satisfied"
+				snapshotVersion: snap.version
+				trace: trace
+			})
+		}
+		if snap.rules.Len() == 0 {
+			return .Ok(AuthDecision{
+				allowed: true
+				matchedRuleId: "rebac:" + req.requiredRelation
+				effect: .Allow
+				reason: "ReBAC relation '" + req.requiredRelation + "' satisfied"
+				snapshotVersion: snap.version
+				trace: trace
+			})
+		}
+	}
+
+	let hasRoleBindings = snap.roleBindings.Len() > 0
+	var subjectRoles = RoleSet.Single(req.subject)
+	if hasRoleBindings {
+		try CollectRolesInto(snap.roleBindings, req.subject, req.domain, var subjectRoles)
+	}
+	let hasResourceBindings = snap.resourceBindings.Len() > 0
+	var objectGroups = RoleSet.Single(req.object)
+	if hasResourceBindings {
+		try CollectRolesInto(snap.resourceBindings, req.object, req.domain, var objectGroups)
+	}
+	trace.Push(TraceStep{
+		layer: "rbac"
+		ruleId: ""
+		matched: true
+		effect: ""
+		detail: "resolved " + subjectRoles.Len().ToString() + " subject identities and " +
+			objectGroups.Len().ToString() + " object groups in domain '" + req.domain + "'"
+	})
+
+	let reqDomainInvalid = IsInvalidRequestDomain(req.domain)
+	var abacEnvOpt: ?expr.Env = .None
+	var populatedMask: U32 = 0u32
+	var hasAllow = false
+	var firstAllowId = ""
+	var hasDeny = false
+	var firstDenyId = ""
+	var hasBest = false
+	var bestPriority: I64 = 0
+	var bestEffect = Effect.Deny
+	var bestRuleId = ""
+
+	let ruleCount = snap.rules.Len()
+	var ri: I64 = 0
+	for ri < ruleCount {
+		let rule = snap.rules[ri]
+		let meta = st.ruleMetas[ri]
+		ri += 1
+
+		if !MatchCompiledDomain(meta, req.domain, reqDomainInvalid, rule.domain) {
+			continue
+		}
+		if !meta.subjectWildcard && !subjectRoles.Has(rule.subject) {
+			continue
+		}
+		if !MatchCompiledAction(meta, req.action) {
+			continue
+		}
+
+		var objMatched = false
+		if meta.objectKind == OBJ_REBAC {
+			let ok = try CheckRelationCompiled(st, req.subject, meta.rebacRel, req.object, req.domain)
+			objMatched = ok
+			trace.Push(TraceStep{
+				layer: "rebac"
+				ruleId: rule.id
+				matched: ok
+				effect: rule.effect.ToString()
+				detail: "rule rebac:" + meta.rebacRel + " on " + req.object
+			})
+		} else if MatchCompiledStaticObject(meta, req.object, reqObjBs, rule.object) {
+			objMatched = true
+		} else if hasResourceBindings && objectGroups.Has(rule.object) {
+			objMatched = true
+		}
+		if !objMatched {
+			continue
+		}
+
+		if let .Some(prog) = rule.compiled {
+			if !EvalAbacTraced(
+					prog,
+					rule,
+					req,
+					var subjectRoles,
+					meta.abacMask,
+					var abacEnvOpt,
+					var populatedMask,
+					trace,
+				) {
+				continue
+			}
+		} else {
+			trace.Push(TraceStep{
+				layer: "rbac"
+				ruleId: rule.id
+				matched: true
+				effect: rule.effect.ToString()
+				detail: "matched rule " + rule.id + " (priority=" + rule.priority.ToString() + ")"
+			})
+		}
+
+		match rule.effect {
+			.Allow => {
+				if !hasAllow {
+					hasAllow = true
+					firstAllowId = rule.id
+				}
+			}
+			.Deny => {
+				if !hasDeny {
+					hasDeny = true
+					firstDenyId = rule.id
+				}
+			}
+		}
+
+		if !hasBest || rule.priority < bestPriority {
+			hasBest = true
+			bestPriority = rule.priority
+			bestEffect = rule.effect
+			bestRuleId = rule.id
+		} else if rule.priority == bestPriority && rule.effect == .Deny && bestEffect != .Deny {
+			bestEffect = .Deny
+			bestRuleId = rule.id
+		}
+	}
+
+	.Ok(BuildCombinedDecision(
+		snap,
+		hasAllow,
+		firstAllowId,
+		hasDeny,
+		firstDenyId,
+		hasBest,
+		bestPriority,
+		bestEffect,
+		bestRuleId,
+		trace,
+	))
+}

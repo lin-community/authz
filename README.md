@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Pure-Lin unified authorization engine (`v0.1.2`, `Lin >= 0.22.0`) combining **RBAC**, **Multi-Tenant Domain isolation**, **ABAC** (powered by `lin-community/expr` bounded bytecode VM), and **ReBAC** relation graphs with cycle and depth protection (`MAX_REBAC_DEPTH = 16`).
+Pure-Lin unified authorization engine (`v0.1.4`, `Lin >= 0.22.0`) combining **RBAC**, **Multi-Tenant Domain isolation**, **ABAC** (powered by `lin-community/expr` bounded bytecode VM), and **ReBAC** relation graphs with cycle and depth protection (`MAX_REBAC_DEPTH = 16`).
 
 ## Features
 
@@ -25,7 +25,7 @@ Add `authz` to your `lin.toml` (requires `lin = ">=0.22.0"`):
 
 ```toml
 [dependencies]
-authz = { pkg = "lin-community/authz", version = ">=0.1.0" }
+authz = { pkg = "lin-community/authz", version = ">=0.1.4" }
 ```
 
 ## Quick Start
@@ -55,18 +55,18 @@ let decision = try enforcer.Enforce(authz.AuthRequest{
 
 ## Benchmarks
 
-Verified on `Lin 0.22.0-rc.1` (`aarch64-macos`, `--opt speed --samples 5 --time 200ms`):
+Verified on `Lin 0.22.0` (`aarch64-macos`, `--opt speed --time 100ms --samples 3`):
 
-| Benchmark | `0.1.1` Baseline | `0.1.2` Optimized | Speedup |
+| Benchmark | `0.1.3` Baseline | `0.1.4` Optimized | Delta |
 | --- | --- | --- | --- |
-| `BenchPolicyRbacEnforce` | `5.2 us` (`2.5 KB / 41 allocs`) | `920.3 ns` (`15 B / 1 alloc`) | **5.65x** |
-| `BenchPolicyAbacCompiledExprEnforce` | `9.4 us` (`5.4 KB / 53 allocs`) | `2.0 us` (`782 B / 5 allocs`) | **4.70x** |
-| `BenchPolicyRebacMultiHop` | `3.7 us` (`1.1 KB / 33 allocs`) | `653.5 ns` (`16 B / 1 alloc`) | **5.66x** |
+| `BenchPolicyRbacEnforce` | `1.3 us` (`13 B / 1 alloc`) | `723.9 ns` (`13 B / 1 alloc`) | **-42.9%** |
+| `BenchPolicyAbacCompiledExprEnforce` | `3.0 us` (`774 B / 5 allocs`) | `2.0 us` (`785 B / 5 allocs`) | **-33.6%** |
+| `BenchPolicyRebacMultiHop` | `901.5 ns` (`16 B / 1 alloc`) | `544.4 ns` (`14 B / 1 alloc`) | **-39.6%** |
 
 ## Cross-Target Support & Scope
 
 - Checked with zero warnings on `native --include-tests`, `x86_64-linux --include-tests`, `x86_64-windows --include-tests`, and `wasm32-wasi`.
-- Dependency: `lin-community/expr` (`>=0.1.2`, locked to `0.1.4`).
+- Dependency: `lin-community/expr` (`>=0.1.2`, locked to `0.1.5`).
 - Resource limits include `MAX_REBAC_DEPTH = 16`, `MAX_ROLE_DEPTH = 16`, `MAX_REBAC_VISITS = 512`, and `MAX_POLICY_RULES = 100000`. Persistent backing stores can be plugged in via the `PolicyStore` trait (`MemoryPolicyStore` is included out of the box).
 
 ## Verification
@@ -77,6 +77,8 @@ lin check --deny-warnings --include-tests .
 lin check --target x86_64-linux --deny-warnings .
 lin check --target wasm32-wasi --deny-warnings .
 lin test --no-cache .
+lin test --no-cache --opt speed .
+lin test --no-cache --race .
 ```
 
 ## License

@@ -1,0 +1,378 @@
+//! Precompiled snapshot metadata and fast compiled ReBAC graph evaluation.
+
+struct CompiledRuleMeta {
+	domainWildcard: Bool
+	subjectWildcard: Bool
+	actionKind: U8
+	actionExact: String
+	actionParts: List[String]
+	objectKind: U8
+	objTrailingWildcard: Bool
+	rebacRel: String
+	abacMask: U32
+}
+
+struct CompiledRelation {
+	subject: String
+	relation: String
+	object: String
+	domain: String
+	domainWildcard: Bool
+	subjectWildcard: Bool
+	isUserset: Bool
+	usersetObj: String
+	usersetRel: String
+}
+
+struct EnforcerState {
+	snap: PolicySnapshot
+	ruleMetas: List[CompiledRuleMeta]
+	compiledRelations: List[CompiledRelation]
+}
+
+fun CompileRuleMeta(r: PolicyRule) -> CompiledRuleMeta {
+	let domainWildcard = r.domain.Len() == 1 && r.domain.ByteAt(0) == b'*'
+	let subjectWildcard = r.subject.Len() == 1 && r.subject.ByteAt(0) == b'*'
+
+	let actBs = r.action.Bytes()
+	var actionKind = ACTION_EXACT
+	var actionExact = r.action
+	let actionParts: List[String] = []
+	if actBs.Len() == 1 && actBs[0] == b'*' {
+		actionKind = ACTION_ANY
+	} else if ContainsByte(actBs, b'|') {
+		actionKind = ACTION_PIPE
+		for part in r.action.Split("|") {
+			actionParts.Push(part.Trim())
+		}
+	} else {
+		actionExact = r.action.Trim()
+	}
+
+	let objBs = r.object.Bytes()
+	let objLen = objBs.Len()
+	var objectKind = OBJ_EXACT
+	var objTrailingWildcard = false
+	var rebacRel = ""
+	if StartsWithRebacPrefix(objBs) {
+		objectKind = OBJ_REBAC
+		rebacRel = r.object.Slice(6, objLen)
+	} else if objLen == 1 && objBs[0] == b'*' {
+		objectKind = OBJ_ANY
+	} else if ContainsSlashColon(objBs) {
+		objectKind = OBJ_PARAM
+		objTrailingWildcard = objLen >= 2 && objBs[objLen - 2] == b'/' && objBs[objLen - 1] == b'*'
+	} else if objLen >= 2 && objBs[objLen - 2] == b'/' && objBs[objLen - 1] == b'*' {
+		objectKind = OBJ_PREFIX
+	}
+
+	let abacMask = match r.compiled {
+		.Some(_) => ComputeAbacEnvMask(r.conditionExpr)
+		.None => 0u32
+	}
+
+	CompiledRuleMeta{
+		domainWildcard: domainWildcard
+		subjectWildcard: subjectWildcard
+		actionKind: actionKind
+		actionExact: actionExact
+		actionParts: actionParts
+		objectKind: objectKind
+		objTrailingWildcard: objTrailingWildcard
+		rebacRel: rebacRel
+		abacMask: abacMask
+	}
+}
+
+fun CompileRelations(relations: List[RelationTuple]) -> List[CompiledRelation] {
+	let n = relations.Len()
+	let out = List[CompiledRelation].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		let t = relations[i]
+		let domWild = t.domain.Len() == 0 || (t.domain.Len() == 1 && t.domain.ByteAt(0) == b'*')
+		let subWild = t.subject.Len() == 1 && t.subject.ByteAt(0) == b'*'
+		let sbs = t.subject.Bytes()
+		let hashIdx = FindUsersetHash(sbs)
+		let isUs = hashIdx > 0 && hashIdx + 1 < sbs.Len()
+		let usObj = if isUs {
+			t.subject.Slice(0, hashIdx)
+		} else {
+			""
+		}
+		let usRel = if isUs {
+			t.subject.Slice(hashIdx + 1, sbs.Len())
+		} else {
+			""
+		}
+		out.Push(CompiledRelation{
+			subject: t.subject
+			relation: t.relation
+			object: t.object
+			domain: t.domain
+			domainWildcard: domWild
+			subjectWildcard: subWild
+			isUserset: isUs
+			usersetObj: usObj
+			usersetRel: usRel
+		})
+		i += 1
+	}
+	out
+}
+
+fun BuildEnforcerState(snap: PolicySnapshot) -> EnforcerState {
+	let n = snap.rules.Len()
+	let metas = List[CompiledRuleMeta].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		metas.Push(CompileRuleMeta(snap.rules[i]))
+		i += 1
+	}
+	EnforcerState{
+		snap: snap
+		ruleMetas: metas
+		compiledRelations: CompileRelations(snap.relations)
+	}
+}
+
+@Inline
+@NoGC
+fun CompiledDomainApplies(rel: CompiledRelation, reqDomain: String) -> Bool {
+	rel.domainWildcard || rel.domain == reqDomain
+}
+
+fun CheckCompiledParentInheritance(
+	st: ^EnforcerState,
+	subject: String,
+	inh: InheritRule,
+	object: String,
+	domain: String,
+	depth: I64,
+	var stackObj: Array[String, 18],
+	var stackRel: Array[String, 18],
+	var state: RebacEvalState,
+) -> Bool {
+	let rLen = st.compiledRelations.Len()
+	var ri: I64 = 0
+	for ri < rLen {
+		let t = st.compiledRelations[ri]
+		ri += 1
+		if t.subject != object || t.relation != inh.parentRelation || !CompiledDomainApplies(t, domain) {
+			continue
+		}
+		if CheckRebacCompiledRecursive(
+				st,
+				subject,
+				inh.requiredParentPerm,
+				t.object,
+				domain,
+				depth + 1,
+				var stackObj,
+				var stackRel,
+				var state,
+			) {
+			return true
+		}
+	}
+	false
+}
+
+fun CheckRebacCompiledRecursive(
+	st: ^EnforcerState,
+	subject: String,
+	relation: String,
+	object: String,
+	domain: String,
+	depth: I64,
+	var stackObj: Array[String, 18],
+	var stackRel: Array[String, 18],
+	var state: RebacEvalState,
+) -> Bool {
+	if depth > MAX_REBAC_DEPTH {
+		state.depthHit = true
+		return false
+	}
+	state.visits += 1
+	if state.visits > MAX_REBAC_VISITS {
+		state.depthHit = true
+		return false
+	}
+	var si: I64 = 0
+	for si < depth {
+		if stackObj[si] == object && stackRel[si] == relation {
+			state.cycleHit = true
+			state.cycleObj = object
+			state.cycleRel = relation
+			return false
+		}
+		si += 1
+	}
+	stackObj[depth] = object
+	stackRel[depth] = relation
+
+	// 1. Direct tuple match & pre-parsed userset indirection.
+	let rLen = st.compiledRelations.Len()
+	var ri: I64 = 0
+	for ri < rLen {
+		let t = st.compiledRelations[ri]
+		ri += 1
+		if t.object != object || t.relation != relation || !CompiledDomainApplies(t, domain) {
+			continue
+		}
+		if t.subjectWildcard || t.subject == subject {
+			return true
+		}
+		if t.isUserset &&
+				CheckRebacCompiledRecursive(
+				st,
+				subject,
+				t.usersetRel,
+				t.usersetObj,
+				domain,
+				depth + 1,
+				var stackObj,
+				var stackRel,
+				var state,
+			) {
+			return true
+		}
+	}
+
+	// 2. Relation implications (e.g. `owner` -> `editor` -> `viewer`).
+	let imps = st.snap.implications
+	let iLen = imps.Len()
+	var ii: I64 = 0
+	for ii < iLen {
+		let imp = imps[ii]
+		ii += 1
+		if imp.implies == relation &&
+				CheckRebacCompiledRecursive(
+				st,
+				subject,
+				imp.relation,
+				object,
+				domain,
+				depth + 1,
+				var stackObj,
+				var stackRel,
+				var state,
+			) {
+			return true
+		}
+	}
+
+	// 3. Parent object inheritance (`tuple-to-userset`).
+	let inhs = st.snap.inheritRules
+	let hLen = inhs.Len()
+	var hi: I64 = 0
+	for hi < hLen {
+		let inh = inhs[hi]
+		hi += 1
+		if inh.targetPerm != relation {
+			continue
+		}
+		if CheckCompiledParentInheritance(
+				st,
+				subject,
+				inh,
+				object,
+				domain,
+				depth,
+				var stackObj,
+				var stackRel,
+				var state,
+			) {
+			return true
+		}
+	}
+
+	false
+}
+
+/// Evaluates ReBAC relation graph using precompiled relation metadata (zero slice allocations).
+fun CheckRelationCompiled(
+	st: ^EnforcerState,
+	subject: String,
+	relation: String,
+	object: String,
+	domain: String,
+) -> Bool ! PolicyError {
+	if subject.Len() == 0 || relation.Len() == 0 || object.Len() == 0 {
+		return .Err(PolicyError.New(.InvalidRequest, "ReBAC subject, relation, and object must be non-empty"))
+	}
+	var stackObj: Array[String, 18] = [
+		"", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "",
+	]
+	var stackRel: Array[String, 18] = [
+		"", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "",
+	]
+	var state = RebacEvalState{}
+	let ok = CheckRebacCompiledRecursive(
+		st,
+		subject,
+		relation,
+		object,
+		domain,
+		0,
+		var stackObj,
+		var stackRel,
+		var state,
+	)
+	if ok {
+		return .Ok(true)
+	}
+	if state.cycleHit {
+		return .Err(PolicyError.New(.CycleDetected, "cycle detected at " + state.cycleObj + "#" + state.cycleRel + "@" + domain))
+	}
+	if state.depthHit {
+		return .Err(PolicyError.New(
+			.MaxDepthExceeded,
+			"ReBAC traversal exceeded MAX_REBAC_DEPTH (" + MAX_REBAC_DEPTH.ToString() + ")",
+		))
+	}
+	.Ok(false)
+}
+
+@Inline
+@NoGC
+fun MatchCompiledDomain(meta: CompiledRuleMeta, reqDomain: String, reqDomainInvalid: Bool, ruleDomain: String) -> Bool {
+	if meta.domainWildcard {
+		return true
+	}
+	!reqDomainInvalid && reqDomain == ruleDomain
+}
+
+@Inline
+fun MatchCompiledAction(meta: CompiledRuleMeta, reqAct: String) -> Bool {
+	if meta.actionKind == ACTION_ANY {
+		return true
+	}
+	if meta.actionKind == ACTION_EXACT {
+		return reqAct == meta.actionExact
+	}
+	let n = meta.actionParts.Len()
+	var i: I64 = 0
+	for i < n {
+		if meta.actionParts[i] == reqAct {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+@Inline
+@NoGC
+fun MatchCompiledStaticObject(meta: CompiledRuleMeta, reqObj: String, reqObjBs: Slice[U8], ruleObj: String) -> Bool {
+	if meta.objectKind == OBJ_ANY {
+		return true
+	}
+	if meta.objectKind == OBJ_EXACT {
+		return reqObj == ruleObj
+	}
+	if meta.objectKind == OBJ_PREFIX {
+		return MatchPrefixPatternBytes(reqObjBs, ruleObj.Bytes())
+	}
+	MatchParamPatternBytes(reqObjBs, ruleObj.Bytes(), meta.objTrailingWildcard)
+}

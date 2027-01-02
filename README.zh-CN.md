@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-纯 Lin 统一权限引擎（`v0.1.2`，`Lin >= 0.22.0`）：融合 **RBAC**、**多租户域隔离**、**ABAC**（基于 `lin-community/expr` 有界字节码虚拟机）与 **ReBAC** 关系图（内置环路检测与深度防线 `MAX_REBAC_DEPTH = 16`）。
+纯 Lin 统一权限引擎（`v0.1.4`，`Lin >= 0.22.0`）：融合 **RBAC**、**多租户域隔离**、**ABAC**（基于 `lin-community/expr` 有界字节码虚拟机）与 **ReBAC** 关系图（内置环路检测与深度防线 `MAX_REBAC_DEPTH = 16`）。
 
 ## 核心特性
 
@@ -25,7 +25,7 @@
 
 ```toml
 [dependencies]
-authz = { pkg = "lin-community/authz", version = ">=0.1.0" }
+authz = { pkg = "lin-community/authz", version = ">=0.1.4" }
 ```
 
 ## 快速上手
@@ -55,18 +55,18 @@ let decision = try enforcer.Enforce(authz.AuthRequest{
 
 ## 基准测试
 
-在 `Lin 0.22.0-rc.1`（`aarch64-macos`，`--opt speed --samples 5 --time 200ms`）上实测：
+在 `Lin 0.22.0`（`aarch64-macos`，`--opt speed --time 100ms --samples 3`）上实测：
 
-| 基准项 | `0.1.1` 基线 | `0.1.2` 优化后 | 加速比 |
+| 基准项 | `0.1.3` 基线 | `0.1.4` 优化后 | 变化 |
 | --- | --- | --- | --- |
-| `BenchPolicyRbacEnforce` | `5.2 us`（`2.5 KB / 41 allocs`） | `920.3 ns`（`15 B / 1 alloc`） | **5.65x** |
-| `BenchPolicyAbacCompiledExprEnforce` | `9.4 us`（`5.4 KB / 53 allocs`） | `2.0 us`（`782 B / 5 allocs`） | **4.70x** |
-| `BenchPolicyRebacMultiHop` | `3.7 us`（`1.1 KB / 33 allocs`） | `653.5 ns`（`16 B / 1 alloc`） | **5.66x** |
+| `BenchPolicyRbacEnforce` | `1.3 us`（`13 B / 1 alloc`） | `723.9 ns`（`13 B / 1 alloc`） | **-42.9%** |
+| `BenchPolicyAbacCompiledExprEnforce` | `3.0 us`（`774 B / 5 allocs`） | `2.0 us`（`785 B / 5 allocs`） | **-33.6%** |
+| `BenchPolicyRebacMultiHop` | `901.5 ns`（`16 B / 1 alloc`） | `544.4 ns`（`14 B / 1 alloc`） | **-39.6%** |
 
 ## 跨目标支持与说明
 
 - 已通过 `native --include-tests`、`x86_64-linux --include-tests`、`x86_64-windows --include-tests` 与 `wasm32-wasi` 零警告检查。
-- 依赖：`lin-community/expr`（`>=0.1.2`，锁至 `0.1.4`）。
+- 依赖：`lin-community/expr`（`>=0.1.2`，锁至 `0.1.5`）。
 - 默认安全上限包含 `MAX_REBAC_DEPTH = 16`、`MAX_ROLE_DEPTH = 16`、`MAX_REBAC_VISITS = 512` 与 `MAX_POLICY_RULES = 100000`。内置 `MemoryPolicyStore`，持久化存储可通过实现 `PolicyStore` Trait 接入。
 
 ## 验证
@@ -77,6 +77,8 @@ lin check --deny-warnings --include-tests .
 lin check --target x86_64-linux --deny-warnings .
 lin check --target wasm32-wasi --deny-warnings .
 lin test --no-cache .
+lin test --no-cache --opt speed .
+lin test --no-cache --race .
 ```
 
 ## 许可证

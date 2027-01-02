@@ -1,6 +1,6 @@
 [package]
 name = "authz"
-version = "0.1.3"
+version = "0.1.4"
 lin = ">=0.22.0"
 entry = "src"
 description = "Pure-Lin unified RBAC, multi-tenant domain, ABAC (safe expr VM), and ReBAC authorization engine with Casbin-style model/CSV loading, atomic hot-reload snapshots, policy combiners, and audit traces."

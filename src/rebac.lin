@@ -65,12 +65,21 @@ def RoleSet {
 		if self.count == 1 {
 			return self.inline[0] == name
 		}
+		if self.count <= 8 {
+			var i: I64 = 0
+			for i < self.count {
+				if self.inline[i] == name {
+					return true
+				}
+				i += 1
+			}
+			return false
+		}
 		if let .Some(m) = self.map {
 			return m.Has(name)
 		}
-		let inLim = if self.count < 8 { self.count } else { 8 }
 		var i: I64 = 0
-		for i < inLim {
+		for i < 8 {
 			if self.inline[i] == name {
 				return true
 			}
