@@ -1,0 +1,46 @@
+# authz 0.1.4 — LLM Quick Index (`Lin >= 0.22.0`)
+
+> Pure-Lin (`0` `unsafe`, `0` FFI) unified RBAC, Multi-Tenant Domain, ABAC (`lin-community/expr` VM), and ReBAC authorization engine (`lin-community/authz`, Apache-2.0) with Casbin `.conf`/`.csv` loaders, atomic hot-reload snapshots, and audit traces.
+
+## Install (`lin.toml`)
+```toml
+[dependencies]
+authz = { pkg = "lin-community/authz", version = "0.1.4" }
+```
+
+## Core Public API (`import authz`)
+- **Builder & Loaders**: `PolicyBuilder.New()`, `.WithCombineStrategy(.DenyOverride | .AllowOverride | .Priority)`, `.AddRoleInDomain(user, role, domain)`, `.Allow(id, sub, dom, obj, act, expr)`, `.Deny(...)`, `.BuildEnforcer()`, `ParseModelConf`, `ParsePoliciesCsv` (`p`, `g`, `g2`, `r`, `ri`, `rh`).
+- **Enforcer & Hot-Reload**: `Enforcer`, `enforcer.Enforce(AuthRequest)` -> `AuthDecision` (`allowed`, `matchedRuleId`, `effect`, `reason`, `snapshotVersion`, `trace`), `PolicyStore` trait, `MemoryPolicyStore`, `enforcer.ReloadFromStore(...)` (full validate+compile before atomic `RwLock` swap).
+- **Resource Limits**: `MAX_REBAC_DEPTH = 16`, `MAX_ROLE_DEPTH = 16`, `MAX_REBAC_VISITS = 512`, `MAX_POLICY_RULES = 100000` (fails closed with `CycleDetected` / budget errors).
+
+## Quick Start
+```lin
+import expr
+import authz
+
+let enforcer = try authz.PolicyBuilder.New()
+	.WithCombineStrategy(.DenyOverride)
+	.AddRoleInDomain("alice", "editor", "acme")
+	.Allow("r1", "editor", "acme", "/docs/*", "read|write", "attrs.clearance >= 2")
+	.Deny("r2", "editor", "acme", "/docs/secret", "*", "")
+	.BuildEnforcer()
+
+var attrs: Map[String, expr.ExprValue] = [:]
+attrs.Set("clearance", .Int(3))
+let decision = try enforcer.Enforce(authz.AuthRequest{
+	subject: "alice"
+	domain: "acme"
+	object: "/docs/design"
+	action: "write"
+	attrs: attrs
+})
+```
+
+## Benchmarks (`Lin 0.22.0`, `aarch64-macos`, `--opt speed`)
+- `BenchPolicyRebacMultiHop`: `544.4 ns` (`14 B / 1 alloc`, `-39.6%`)
+- `BenchPolicyRbacEnforce`: `723.9 ns` (`13 B / 1 alloc`, `-42.9%`)
+- `BenchPolicyAbacCompiledExprEnforce`: `2.0 us` (`785 B / 5 allocs`, `-33.6%`)
+
+## Honest Scope Notes
+- Ships `MemoryPolicyStore` in core; plug in SQL/KV/Redis persistence via the `PolicyStore` trait.
+- Cross-target clean on `native`, `x86_64-linux`, `x86_64-windows`, and `wasm32-wasi`. See `docs/ARCHITECTURE.md` and `docs/ROADMAP.md`.
